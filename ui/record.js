@@ -24,13 +24,15 @@ setInterval(() => {
   const t = dur((Date.now() - new Date(S.rec.since)) / 1000);
   const a = $('#rec-clock'); if (a) a.textContent = t;
   const b = $('#rec-status'); if (b) b.textContent = 'REC ' + t;
+  const pc = $('#pause-clock'); if (pc && S.rec.paused) pc.textContent = dur((Date.now() - new Date(S.rec.paused)) / 1000);
 }, 500);
 
 const _renderStatus = renderStatus;
 renderStatus = function () {
   _renderStatus();
   const st = $('#status'); if (!st || !S.rec) return;
-  if (S.rec.recording) st.insertAdjacentHTML('afterbegin', `<span class="si click rec-pill" data-act="go" data-arg="record"><i class="rec-dot"></i><span id="rec-status">REC ${dur((Date.now() - new Date(S.rec.since)) / 1000)}</span></span>`);
+  if (S.rec.recording && S.rec.paused) st.insertAdjacentHTML('afterbegin', `<span class="si click" style="color:var(--warn);font-weight:600" data-act="go" data-arg="record">${ic('pause')}PAUSED</span>`);
+  else if (S.rec.recording) st.insertAdjacentHTML('afterbegin', `<span class="si click rec-pill" data-act="go" data-arg="record"><i class="rec-dot"></i><span id="rec-status">REC ${dur((Date.now() - new Date(S.rec.since)) / 1000)}</span></span>`);
   else if (S.rec.running) st.insertAdjacentHTML('afterbegin', `<span class="si click" data-act="go" data-arg="record" title="Replay buffer is on">${ic('clock')}buffer ${dur(S.rec.bufferSec)}</span>`);
 };
 
@@ -125,7 +127,7 @@ VIEWS.recordings = {
         <div class="small muted">${S.sessions.length} recording${S.sessions.length === 1 ? '' : 's'} · ${groups.length} game${groups.length === 1 ? '' : 's'} · ${fmt(total)} · ${recSort() === 'old' ? 'oldest first' : 'newest first'}</div></div>
         <button class="btn ghost" data-act="recSortFlip">${ic('layers')}${recSort() === 'old' ? 'Newest first' : 'Oldest first'}</button>
         <button class="btn ghost" data-act="reveal" data-arg="${esc(c.dir)}">${ic('folderopen')}Open folder</button>
-        ${st.recording ? `<button class="btn danger" data-act="recStop"><i class="rec-dot"></i>Stop · <span id="rec-clock" class="mono">${dur((Date.now() - new Date(st.since)) / 1000)}</span></button>` : `<button class="btn primary" data-act="go" data-arg="record">${ic('play')}Record</button>`}
+        ${st.recording ? `${st.paused ? `<button class="btn primary" data-act="recResume">${ic('play')}Resume</button>` : `<button class="btn" data-act="recPause">${ic('pause')}Pause</button>`}<button class="btn danger" data-act="recStop"><i class="rec-dot"></i>Stop · <span id="rec-clock" class="mono">${dur((Date.now() - new Date(st.since)) / 1000)}</span></button>` : `<button class="btn primary" data-act="go" data-arg="record">${ic('play')}Record</button>`}
       </div>
       ${groups.length ? `<div class="gfolders">${groups.map(g => { const accts = Object.keys(g.accounts).filter(Boolean).length; const last = sortSes(g.list).at(recSort() === 'old' ? -1 : 0);
         return `<div class="gfolder" data-act="recGame" data-arg="${esc(g.name)}" data-game="${esc(g.name)}">
@@ -182,7 +184,12 @@ VIEWS.record = {
       ${st.error && !st.running ? callout('bad', 'alert', 'The last capture stopped', `<span class="mono small">${esc(st.error.slice(0, 300))}</span>`) : ''}
       ${st.recording ? `<div class="rec-live"><i class="rec-dot big"></i><div class="grow"><div class="rl-t">${esc(MODE[st.mode] || 'Recording')} · <span id="rec-clock" class="mono">${dur((Date.now() - new Date(st.since)) / 1000)}</span></div>
           <div class="small muted">${esc(st.session?.game?.name || '')} · ${fmt(st.recBytes)} so far · ${esc(st.encoder || '')}</div></div>
-          <button class="btn danger big" data-act="recStop">${ic('stop')}Stop <span class="kbd-hint" style="color:inherit">${hk(st.mode === 'prerecord' ? 'hkPre' : 'hkRecord')}</span></button></div>` : ''}
+          ${st.paused ? `<button class="btn primary big" data-act="recResume">${ic('play')}Resume <span class="kbd-hint" style="color:inherit">${hk('hkPause')}</span></button>` : `<button class="btn big" data-act="recPause">${ic('pause')}Pause <span class="kbd-hint">${hk('hkPause')}</span></button>`}
+          <button class="btn danger big" data-act="recStop">${ic('stop')}Stop <span class="kbd-hint" style="color:inherit">${hk(st.mode === 'prerecord' ? 'hkPre' : 'hkRecord')}</span></button></div>
+        ${st.paused ? `<div class="card pause-card"><div class="inrow"><i class="pause-dot"></i><b>Paused</b><span class="mono" id="pause-clock">${dur((Date.now() - new Date(st.paused)) / 1000)}</span><span class="grow"></span><span class="small muted">nothing is being recorded</span></div>
+          <div class="field" style="margin:10px 0 0"><label>What's the break for? <span class="faint">(goes into the video as a chapter and into its proof)</span></label>
+          <input class="in" id="break-reason" value="${esc(st.pauseReason === 'Break' ? '' : st.pauseReason || '')}" placeholder="Eating, phone call, bathroom…" maxlength="80"></div>
+          <p class="small muted" style="margin:6px 0 0">While you're away Bedrock notes whether there was any keyboard or mouse input with the game in front (not which keys) and whether you stayed in the same server - so the proof can say no progress was made.</p></div>` : ''}` : ''}
       ${gameCard(g, f)}
       <div class="grid3" style="margin-top:4px">
         <div class="field"><label>Username <span class="faint">(optional)</span></label><input class="in" data-m="username" value="${esc(f.username)}" placeholder="${st.roblox?.username ? '' : 'your account name'}"></div>
@@ -244,6 +251,8 @@ Object.assign(ACT, {
     const v = await askText('Name this account', 'Shown only in your own lists (empty = automatic)', cur); if (v === null) return;
     S.rec = await call('accountName', { key, name: v }); rerender(); renderSide();
   },
+  recPause: async () => { S.rec = { ...S.rec, ...(await call('recPause', { reason: '' })) }; notice('Paused - nothing is being recorded'); await loadRec(); rerender(); },
+  recResume: async () => { const r = $('#break-reason')?.value; if (r != null) await call('recBreakNote', { reason: r }); await call('recResume'); notice('Recording again'); await loadRec(); rerender(); },
   recSettingsOpen: () => { go('settings'); setTimeout(() => ACT.jump('Recording'), 60); },
 });
 const _setAct = ACT.set;
@@ -341,6 +350,18 @@ document.addEventListener('contextmenu', e => {
   if (items.length) showMenu(e.clientX, e.clientY, items);
 }, true);
 
+// breaks: where, why, and what happened meanwhile
+function breaksBlock(s) {
+  const bs = s.breaks; if (!bs?.length) return '';
+  const total = bs.reduce((a, b) => a + (b.seconds || 0), 0);
+  return `<h2>Breaks</h2>
+    <p class="small muted">${bs.length} break${bs.length === 1 ? '' : 's'}, ${dur(total)} in total, cut out of the video (each is a chapter). Bedrock checked for keyboard/mouse input while you were away - only whether there was any and whether the game was in front, never which keys.</p>
+    <div class="list">${bs.map(b => `<div class="row static brk-row"><span class="mono small" style="width:56px">${dur(b.t)}</span>
+      <div class="grow"><div class="t">${esc(b.reason || 'Break')} <span class="faint small">· ${dur(b.seconds)} · ${esc(new Date(b.from).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}–${esc(new Date(b.to).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</span></div>
+      <div class="s">${b.noGameInput ? `<span style="color:var(--good)">${ic('check')} No input to the game the whole time</span>` : b.gameInputSeconds ? `<span style="color:var(--warn)">${ic('alert')} Input with the game in front for ${b.gameInputSeconds} s (first at ${dur(b.firstGameInput)} into the break)</span>` : 'Game not detected - input not checked'}${b.inputSeconds && !b.gameInputSeconds ? ` · ${b.inputSeconds} s of input in other apps` : ''}
+        ${b.leaves || b.joins ? ` · <span style="color:var(--warn)">${b.leaves ? 'left the server' : ''}${b.leaves && b.joins ? ', ' : ''}${b.joins ? 'joined a server' : ''}</span>` : s.game?.platform === 'Roblox' ? ' · stayed in the same server' : ''}${b.gameRunningAtEnd === false ? ' · <span style="color:var(--warn)">game was closed</span>' : ''}</div></div></div>`).join('')}</div>`;
+}
+
 // ping during the recording: numbers, a small graph and the spikes (times are from the start of the video)
 function pingBlock(p) {
   if (!p) return '';
@@ -362,7 +383,7 @@ function pingBlock(p) {
     <p class="small muted">Measured every ${p.every || 2} s to the ${esc(p.target === 'Roblox game server' ? 'Roblox game server you were on' : 'internet (1.1.1.1)')}.</p>
     <div class="ping-stats">${stat('Average', p.avg)}${stat('Typical worst (95%)', p.p95)}${stat('Best', p.min)}${stat('Worst', p.max)}${stat('Lost', p.loss, '%', p.loss > 2 ? 'bad' : p.loss > 0 ? 'warn' : 'good')}${stat('Spikes', sp.length, '', sp.length > 5 ? 'warn' : 'good')}</div>
     ${graph}
-    ${sp.length ? `<div class="ping-spikes">${sp.map(k => `<span class="chip ${k.lost ? 'bad' : 'warn'}">${dur(k.t)} · ${k.lost ? 'lost' : k.ms + ' ms'}${k.len > 2 ? ` · ${k.len} s` : ''}</span>`).join('')}</div>` : '<p class="small" style="color:var(--good)">No spikes.</p>'}`;
+    ${sp.length ? `<div class="ping-spikes">${sp.map(k => `<span class="chip ${k.lost ? 'bad' : 'warn'}">${k.inBreak ? 'during a break' : dur(k.vt ?? k.t)} · ${k.lost ? 'lost' : k.ms + ' ms'}${k.len > 2 ? ` · ${k.len} s` : ''}</span>`).join('')}</div>` : '<p class="small" style="color:var(--good)">No spikes.</p>'}`;
 }
 
 // leaving and rejoining Roblox servers during the recording
@@ -372,7 +393,7 @@ function serversBlock(v) {
   return `<h2>Servers</h2>
     <p class="small muted">${v.joins} join${v.joins === 1 ? '' : 's'} · ${v.leaves} leave${v.leaves === 1 ? '' : 's'}, from Roblox's own log. Gray in the graph above is time between servers.</p>
     <div class="srv-line">${ev.map(e => { const rej = e.event === 'join' && seenLeave; if (e.event === 'leave') seenLeave = true;
-      return `<div class="srv ${e.event}${e.otherGame ? ' other' : ''}"><span class="mono">${dur(e.t)}</span><b>${e.event === 'leave' ? 'Left the server' : rej ? 'Rejoined' : 'Joined'}</b>${e.otherGame ? `<span class="chip warn">another game · place ${esc(e.placeId)}</span>` : e.event === 'join' && rej ? '<span class="faint small">same game, new server</span>' : ''}</div>`; }).join('')}</div>`;
+      return `<div class="srv ${e.event}${e.otherGame ? ' other' : ''}"><span class="mono">${dur(e.t)}${e.inBreak ? ' <span class="faint small">(on a break)</span>' : ''}</span><b>${e.event === 'leave' ? 'Left the server' : rej ? 'Rejoined' : 'Joined'}</b>${e.otherGame ? `<span class="chip warn">another game · place ${esc(e.placeId)}</span>` : e.event === 'join' && rej ? '<span class="faint small">same game, new server</span>' : ''}</div>`; }).join('')}</div>`;
 }
 
 // ---------- one recording ----------
@@ -416,6 +437,7 @@ VIEWS.session = {
         ${prop('file', 'File', `<span class="mono small">${esc(remote ? s.file : (s.file || '').split(/[\\/]/).pop())}</span> · ${fmt(s.size)} · ${esc(s.encoder || '')} ${esc(s.fps || '')} fps`)}
         ${rock ? prop('cloud', 'Backup', `<a class="link" data-act="entry" data-arg="${esc(rock.id)}">${esc((rock.locations || []).map(l => l.kind === 'remote' ? l.remote : l.kind === 'device' ? l.name + (l.state === 'stored' ? '' : ' (waiting)') : 'this PC').join(', '))}</a>`) : ''}
       </div>
+      ${breaksBlock(s)}
       ${pingBlock(s.ping)}
       ${serversBlock(s.servers)}
       ${it ? `<h2>Verified session</h2>
@@ -463,6 +485,7 @@ function recSettingsSection(t) {
       <span>Save clip (replay buffer)</span><input class="in sm mono" data-m="r.hkClip" value="${hk('hkClip')}" style="width:170px">
       <span>Start / stop recording</span><input class="in sm mono" data-m="r.hkRecord" value="${hk('hkRecord')}" style="width:170px">
       <span>Verified pre-record</span><input class="in sm mono" data-m="r.hkPre" value="${hk('hkPre')}" style="width:170px">
+      <span>Pause / resume</span><input class="in sm mono" data-m="r.hkPause" value="${hk('hkPause')}" style="width:170px">
       <span>Verified panel: full / bar / hidden</span><input class="in sm mono" data-m="r.hkPanel" value="${hk('hkPanel')}" style="width:170px">
       <span>Shrink the verified panel</span><select class="in sm" data-m="r.panelAuto" style="width:auto">${[[0, 'Start as the corner bar'], [10, 'When the game has been in front 10 s'], [20, 'When the game has been in front 20 s'], [60, 'When the game has been in front 1 min'], [-1, 'Only when I press the hotkey']].map(([v, l]) => `<option value="${v}" ${+(c.panelAuto ?? 20) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
     </div>
@@ -490,7 +513,7 @@ function recSettingsSection(t) {
 }
 Object.assign(ACT, {
   recDir: async () => { const d = await call('pickFolder', { title: 'Save recordings in…' }); if (d) recSettings({ dir: d }); },
-  recSave: () => { const r = F().r || {}; const p = {}; for (const k of ['encoder', 'hkClip', 'hkRecord', 'hkPre', 'hkPanel']) if (r[k] != null) p[k] = r[k]; return recSettings(p).then(() => notice('Saved', 'good')); },
+  recSave: () => { const r = F().r || {}; const p = {}; for (const k of ['encoder', 'hkClip', 'hkRecord', 'hkPre', 'hkPanel', 'hkPause']) if (r[k] != null) p[k] = r[k]; return recSettings(p).then(() => notice('Saved', 'good')); },
   audDesk: () => recSettings({ desktopAudio: !S.rec.cfg.desktopAudio }),
   audMic: () => recSettings({ mic: !S.rec.cfg.mic }),
   bkOn: () => bkSettings({ on: !S.backup.on }),
@@ -516,6 +539,7 @@ VIEWS.settings.onChange = (k, el) => {
 // ribbon + palette
 COMMANDS.push(['Record (fast)', () => call('recStart', { mode: 'fast' }).then(loadRec), 'film'], ['Save clip', () => ACT.recClip(), 'download'], ['Recordings', () => ACT.recLib(), 'film'], ['Record…', () => go('record'), 'play']);
 I.play = '<path d="M6 4l14 8-14 8z"/>';
+I.pause = '<path d="M8 5v14M16 5v14"/>';
 const _shell = shell;
 shell = function () {
   _shell();
@@ -524,3 +548,6 @@ shell = function () {
 const _renderTabs = renderTabs;
 renderTabs = function () { _renderTabs(); $('.rb[data-act="recLib"]')?.classList.toggle('on', ['recordings', 'recgame', 'session', 'record'].includes(tab()?.view) || (S.sideMode === 'recordings' && !$('#app').classList.contains('no-side'))); };
 loadRec().catch(() => { });
+// the break's reason is saved as you type (so resuming with the hotkey keeps it)
+let breakNoteT = null;
+document.addEventListener('input', e => { if (e.target.id !== 'break-reason') return; clearTimeout(breakNoteT); const v = e.target.value; breakNoteT = setTimeout(() => call('recBreakNote', { reason: v }).catch(() => { }), 400); });

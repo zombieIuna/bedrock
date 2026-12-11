@@ -25,7 +25,15 @@ public static class Recorder {
     public static string LastError;
 
     sealed class Piece { public string File; public double Start, Dur; public DateTime Wall; public long Size; }
-    sealed class Rec { public JsonObject Session; public string Path; public FileStream Out; public int NextPiece; public DateTime Started, Ended; public bool Wrote; }
+    sealed class Rec {
+        public JsonObject Session; public string Path; public FileStream Out; public int NextPiece; public DateTime Started, Ended; public bool Wrote;
+        // pauses: each stretch of video between breaks is its own file, joined at the end with clean timestamps
+        public byte[] Header; public List<string> Parts = new(); public List<double> PartDur = new(); public bool NewPart;
+        public List<Brk> Breaks = new(); public Brk Open; public bool StopPaused;
+    }
+    /// a pause: when, why (your words), and what happened meanwhile - keyboard/mouse activity (only whether there
+    /// was any, and whether the game was in front - never which keys) and Roblox server changes
+    sealed class Brk { public DateTime From, To; public string Reason; public int InputSec, GameInputSec; public double? FirstGameInput; public bool GameRunningAtEnd; public string GameExe; }
 
     public static JsonObject Cfg {
         get {
@@ -34,7 +42,7 @@ public static class Recorder {
             void D(string k, JsonNode v) { if (c[k] == null) c[k] = v; }
             D("dir", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Bedrock"));
             D("fps", 60); D("quality", 23); D("bufferMin", 5); D("buffer", false); D("desktopAudio", true); D("mic", false);
-            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8"); D("hkPanel", "Ctrl+Shift+F9"); D("panelAuto", 20);
+            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8"); D("hkPanel", "Ctrl+Shift+F9"); D("hkPause", "Ctrl+F9"); D("panelAuto", 20);
             // the first defaults clashed with NVIDIA's overlay (Alt+F9 / Alt+F10)
             if ((string)c["hkClip"] == "Alt+F10" && (string)c["hkRecord"] == "Alt+F9") { c["hkClip"] = "F8"; c["hkRecord"] = "Ctrl+F8"; c["hkPre"] = "Ctrl+Shift+F8"; }
             D("usernameMode", "show"); D("lockAfter", false);
@@ -44,6 +52,55 @@ public static class Recorder {
     public static bool Running => ff != null && !ff.HasExited;
     public static DateTime? Since => current?.Started;
     public static string Mode => (string)current?.Session["mode"];
+    public static DateTime? PausedSince => current?.Open?.From;
+    public static string PauseReason => current?.Open?.Reason;
+
+    public static void Pause(string reason) {
+        Brk b;
+        lock (gate) {
+            var r = current ?? throw new BedrockError("Not recording.");
+            if (r.Open != null) throw new BedrockError("Already paused.");
+            var g = r.Session["game"] as JsonObject;
+            b = r.Open = new Brk { From = DateTime.Now, Reason = CleanReason(reason), GameExe = (string)g?["platform"] == "Roblox" ? "RobloxPlayerBeta" : ((string)g?["exe"])?.Replace(".exe", "") };
+        }
+        new Thread(() => WatchBreak(b)) { IsBackground = true, Name = "break" }.Start();
+        Event?.Invoke(new JsonObject { ["type"] = "recState" });
+    }
+    public static void Resume() {
+        lock (gate) {
+            var r = current ?? throw new BedrockError("Not recording.");
+            if (r.Open == null) return;
+            r.Open.To = DateTime.Now; r.Breaks.Add(r.Open); r.Open = null;
+        }
+        Event?.Invoke(new JsonObject { ["type"] = "recState" });
+    }
+    public static void BreakReason(string reason) { lock (gate) if (current?.Open is Brk b) b.Reason = CleanReason(reason); }
+    static string CleanReason(string s) { s = (s ?? "").Replace('\n', ' ').Replace('\r', ' ').Trim(); return s.Length == 0 ? "Break" : s.Length > 80 ? s[..80] : s; }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] struct LastInput { public uint Size, Time; }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput li);
+    /// once a second: was there any keyboard/mouse input, and was the game in front then? The few seconds around
+    /// pressing pause/resume don't count (that's you pressing the hotkey or the button).
+    static void WatchBreak(Brk b) {
+        uint last = 0;
+        while (true) {
+            Thread.Sleep(1000);
+            bool open; lock (gate) open = current?.Open == b;
+            var li = new LastInput { Size = 8 };
+            if (GetLastInputInfo(ref li) && li.Time != last) {
+                bool first = last == 0; last = li.Time;
+                var at = DateTime.Now.AddMilliseconds(-(uint)(Environment.TickCount - (int)li.Time));
+                if (!first && at > b.From.AddSeconds(3) && (open || at < b.To.AddSeconds(-3))) {
+                    b.InputSec++;
+                    bool game = false;
+                    try { GetWindowThreadProcessId(GetForegroundWindow(), out var pid); using var p = Process.GetProcessById(pid); game = b.GameExe != null && string.Equals(p.ProcessName, b.GameExe, StringComparison.OrdinalIgnoreCase); } catch { }
+                    if (game) { b.GameInputSec++; b.FirstGameInput ??= Math.Round((at - b.From).TotalSeconds); }
+                }
+            }
+            if (!open) break;
+        }
+        try { b.GameRunningAtEnd = b.GameExe != null && Process.GetProcessesByName(b.GameExe).Length > 0; } catch { }
+    }
 
     // FFmpeg lives in a job that is closed with Bedrock: if Bedrock ends in any way (crash, Task Manager), the
     // capture ends too - nothing keeps recording in the background
@@ -208,6 +265,16 @@ public static class Recorder {
             var r = current; if (r == null) return;
             while (r.NextPiece < Dropped + pieces.Count) {
                 var p = pieces[r.NextPiece - Dropped];
+                // during a pause: skip the piece (the one in progress when you pause/resume is kept)
+                bool inBreak = (r.Open != null && p.Wall >= r.Open.From) || (r.StopPaused && p.Wall >= r.Breaks[^1].From) || r.Breaks.Any(b => p.Wall >= b.From && p.Wall.AddSeconds(p.Dur) <= b.To);
+                if (inBreak) { r.NextPiece++; if (r.Wrote) r.NewPart = true; continue; }
+                if (r.NewPart) {
+                    r.NewPart = false; r.Out.Dispose();
+                    var next = r.Path + $".part{r.Parts.Count + 1}";
+                    r.Parts.Add(next); r.PartDur.Add(0);
+                    r.Out = new FileStream(next, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20); r.Out.Write(r.Header);
+                }
+                r.PartDur[^1] += p.Dur;
                 if (!r.Wrote) { r.Wrote = true; r.Session["started"] = p.Wall.ToString("o"); } // when the video's first frame was taken
                 r.Ended = p.Wall.AddSeconds(p.Dur);
                 using (var src = new FileStream(p.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) src.CopyTo(r.Out);
@@ -270,7 +337,7 @@ public static class Recorder {
             var session = preset ?? NewSession(mode, game, meta);
             var path = OutPath(session, mode == "prerecord" ? "Verified" : mode == "detailed" ? "Session" : "Recording");
             var r = new Rec { Session = session, Path = path, Started = DateTime.Now, Out = new FileStream(path + ".part", FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20) };
-            r.Out.Write(header);
+            r.Out.Write(header); r.Header = header; r.Parts.Add(path + ".part"); r.PartDur.Add(0);
             // normally from the piece in progress right now (so the last seconds are kept); for a verified recording
             // from the next one, which starts after the panel is on screen
             r.NextPiece = Dropped + pieces.Count + (nextPiece ? 1 : 0);
@@ -285,6 +352,7 @@ public static class Recorder {
         Rec r;
         lock (gate) { r = current; if (r == null) throw new BedrockError("Not recording."); }
         var stopAt = DateTime.Now;
+        lock (gate) if (r.Open != null) { r.Open.To = stopAt; r.Breaks.Add(r.Open); r.Open = null; r.StopPaused = true; } // stopped while paused: nothing after the pause is kept
         for (int i = 0; i < 70; i++) { lock (gate) { if (pieces.Count > 0 && pieces[^1].Wall.AddSeconds(pieces[^1].Dur) >= stopAt.AddSeconds(-0.5)) break; } Thread.Sleep(100); }
         Append();
         lock (gate) { current = null; r.Out.Dispose(); }
@@ -293,7 +361,11 @@ public static class Recorder {
         if (extra != null) foreach (var (k, v) in extra) r.Session[k] = v?.DeepClone();
         if (!((bool?)Cfg["buffer"] ?? false)) StopEngine();
         Event?.Invoke(new JsonObject { ["type"] = "recState", ["finishing"] = true });
-        Rewrap(r.Path + ".part", r.Path);
+        if (r.Breaks.Count > 0) r.Session["breaks"] = BreakInfo(r);
+        var parts = r.Parts.Where(f => File.Exists(f) && new FileInfo(f).Length > r.Header.Length).ToList();
+        if (parts.Count <= 1) { if (parts.Count == 1 && parts[0] != r.Path + ".part") File.Move(parts[0], r.Path + ".part", true); Rewrap(r.Path + ".part", r.Path); }
+        else Join(r, parts);
+        foreach (var f in r.Parts) try { if (File.Exists(f)) File.Delete(f); } catch { }
         return Finish(r.Session, r.Path);
     }
 
@@ -317,11 +389,68 @@ public static class Recorder {
             return new JsonObject {
                 ["running"] = Running, ["recording"] = current != null, ["buffer"] = (bool?)Cfg["buffer"] ?? false,
                 ["mode"] = (string)current?.Session["mode"], ["since"] = current?.Started.ToString("o"),
+                ["paused"] = current?.Open?.From.ToString("o"), ["pauseReason"] = current?.Open?.Reason, ["breaks"] = current?.Breaks.Count ?? 0,
                 ["bufferSec"] = Math.Round(pieces.Sum(p => p.Dur)), ["bufferBytes"] = pieces.Sum(p => p.Size),
                 ["recBytes"] = current?.Out.Length ?? 0, ["encoder"] = encoderCache, ["ffmpeg"] = FfMpeg != null, ["error"] = LastError,
                 ["session"] = current?.Session.DeepClone(),
             };
         }
+    }
+
+    /// where each break sits in the video, and what it says about it
+    static JsonArray BreakInfo(Rec r) {
+        var t0 = DateTime.TryParse((string)r.Session["started"], out var x) ? x : r.Started;
+        var arr = new JsonArray(); double before = 0;
+        foreach (var b in r.Breaks) {
+            var len = (b.To - b.From).TotalSeconds;
+            var ev = Roblox.Events(b.From, b.To);
+            arr.Add(new JsonObject {
+                ["t"] = Math.Max(0, Math.Round((b.From - t0).TotalSeconds - before)), // position in the video
+                ["from"] = b.From.ToString("o"), ["to"] = b.To.ToString("o"), ["seconds"] = Math.Round(len), ["reason"] = b.Reason,
+                ["inputSeconds"] = b.InputSec, ["gameInputSeconds"] = b.GameInputSec, ["firstGameInput"] = b.FirstGameInput,
+                ["noGameInput"] = b.GameExe != null && b.GameInputSec == 0, ["gameRunningAtEnd"] = b.GameExe != null ? b.GameRunningAtEnd : null,
+                ["leaves"] = ev.Count(e => e.Kind == "leave"), ["joins"] = ev.Count(e => e.Kind == "join"),
+            });
+            before += len;
+        }
+        return arr;
+    }
+    /// wall-clock moment -> position in the video (breaks taken out); null while inside a break
+    static double? VideoTime(JsonObject s, DateTime t0, DateTime w) {
+        double off = (w - t0).TotalSeconds;
+        foreach (var b in (s["breaks"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()) {
+            var f = DateTime.Parse((string)b["from"]); var to = DateTime.Parse((string)b["to"]);
+            if (w >= to) off -= (to - f).TotalSeconds; else if (w >= f) return null;
+        }
+        return Math.Max(0, Math.Round(off));
+    }
+    static string Len(double sec) => sec < 60 ? $"{sec:0} s" : sec < 3600 ? $"{sec / 60:0} min" : $"{(int)(sec / 3600)} h {sec % 3600 / 60:0} min";
+    /// several stretches (with breaks between) -> one MP4 with continuous timestamps and a chapter at each break
+    static void Join(Rec r, List<string> parts) {
+        var dir = System.IO.Path.GetDirectoryName(r.Path); var tag = Guid.NewGuid().ToString("n")[..8];
+        var list = System.IO.Path.Combine(dir, $".join-{tag}.txt"); var meta = System.IO.Path.Combine(dir, $".chapters-{tag}.txt");
+        try {
+            File.WriteAllText(list, string.Join("\n", parts.Select(f => "file '" + f.Replace("'", "'\\''") + "'")));
+            string Esc(string v) => Regex.Replace(v, @"([=;#\\\n])", "\\$1");
+            var sb = new StringBuilder(";FFMETADATA1\n"); double at = 0; var brk = r.Session["breaks"] as JsonArray;
+            for (int i = 0; i < parts.Count; i++) {
+                var d = i < r.PartDur.Count ? r.PartDur[r.Parts.IndexOf(parts[i])] : 0;
+                var title = i == 0 ? "Start" : $"After break: {(string)brk?[i - 1]?["reason"] ?? "Break"} ({Len((double?)brk?[i - 1]?["seconds"] ?? 0)})";
+                sb.Append($"[CHAPTER]\nTIMEBASE=1/1000\nSTART={(long)(at * 1000)}\nEND={(long)((at + d) * 1000)}\ntitle={Esc(title)}\n");
+                at += d;
+            }
+            File.WriteAllText(meta, sb.ToString());
+            var p = Process.Start(new ProcessStartInfo(FfMpeg, $"-hide_banner -loglevel error -y -f concat -safe 0 -i \"{list}\" -i \"{meta}\" -map 0 -map_metadata 1 -map_chapters 1 -c copy -movflags +faststart \"{r.Path}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true });
+            Contain(p);
+            var err = p.StandardError.ReadToEndAsync(); p.WaitForExit();
+            if (p.ExitCode == 0 && File.Exists(r.Path)) return;
+            Store.Log("join failed: " + err.Result);
+        } catch (Exception e) { Store.Log("join: " + e.Message); }
+        finally { try { File.Delete(list); } catch { } try { File.Delete(meta); } catch { } }
+        // fallback: one file with a gap in its timeline (still every frame that was recorded)
+        try { File.Delete(r.Path); } catch { }
+        using (var o = new FileStream(r.Path + ".part", FileMode.Create)) { o.Write(r.Header); foreach (var f in parts) { using var i = File.OpenRead(f); i.Position = r.Header.Length; i.CopyTo(o); } }
+        Rewrap(r.Path + ".part", r.Path);
     }
 
     /// stitched pieces -> a normal MP4 that starts at 0:00, knows its length and seeks instantly (stream copy,
@@ -378,7 +507,11 @@ public static class Recorder {
         } catch { }
         session["size"] = new FileInfo(path).Length;
         if (DateTime.TryParse((string)session["started"], out var t0) && DateTime.TryParse((string)session["ended"], out var t1)) {
-            if (PingMeter.For(t0, t1) is JsonObject ping) session["ping"] = ping;
+            if (PingMeter.For(t0, t1) is JsonObject ping) {
+                // spike times as positions in the video (the graph itself stays on the clock, breaks included)
+                if (session["breaks"] != null) foreach (var k in (ping["spikes"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()) { var vt = VideoTime(session, t0, t0.AddSeconds((double?)k["t"] ?? 0)); if (vt != null) k["vt"] = vt; else k["inBreak"] = true; }
+                session["ping"] = ping;
+            }
             // leaving and rejoining servers during the recording (times from Roblox's own log)
             var ev = Roblox.Events(t0, t1);
             if (ev.Count > 0) {
@@ -386,7 +519,9 @@ public static class Recorder {
                 session["servers"] = new JsonObject {
                     ["joins"] = ev.Count(e => e.Kind == "join"), ["leaves"] = ev.Count(e => e.Kind == "leave"),
                     ["events"] = new JsonArray(ev.Select(e => {
-                        var j = new JsonObject { ["t"] = Math.Max(0, Math.Round((e.At - t0).TotalSeconds)), ["event"] = e.Kind };
+                        var vt = VideoTime(session, t0, e.At);
+                        var j = new JsonObject { ["t"] = vt ?? Math.Max(0, Math.Round((e.At - t0).TotalSeconds)), ["event"] = e.Kind };
+                        if (vt == null) j["inBreak"] = true;
                         if (e.Place != null && gamePlace != null && e.Place != gamePlace) { j["otherGame"] = true; j["placeId"] = e.Place; }
                         return (JsonNode)j;
                     }).ToArray()),

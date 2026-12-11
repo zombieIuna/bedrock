@@ -18,6 +18,10 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
   stops a fast recording that needs no input. Roblox is detected from the client's own log (place id, universe,
   account), with the game's name and icon from Roblox's public API. Every video gets a SHA-256, an info file with
   its own hash, the place id hashed, and the username shown, hidden or hashed with a private salt.
+- **Pause** (**Ctrl+F9**): breaks are cut out of the video (joined with continuous timestamps, a chapter at
+  each break, with the reason you type). While paused Bedrock notes only whether there was keyboard/mouse input
+  with the game in front (never which keys) and whether you left the Roblox server, so the proof can show no
+  progress was made during the break.
 - **Recordings library**: a folder per game, then per account (told apart by the Roblox user id, kept only as a
   keyed hash, so a renamed account stays one account), oldest first or newest first, with big thumbnails, titles
   and descriptions. Right-click a video to play it, show it in Explorer, save a copy, back it up or copy its proof;

@@ -190,9 +190,10 @@ abstract class GlassWindow : Form {
     }
     protected void RecBadge(Graphics g, float x, float cy, string time, bool blink) {
         using var f = Mono(12f);
+        var col = Recorder.PausedSince != null ? Warn : Rec; if (Recorder.PausedSince is DateTime ps) { time = "PAUSED " + Elapsed(DateTime.Now - ps)[3..]; blink = true; }
         var w = W(g, time, f) + 34 * S; var r = new RectangleF(x - w, cy - 12 * S, w, 24 * S);
-        Pill(g, r, Color.FromArgb(46, Rec));
-        Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), r.X + 13 * S, cy, 4.5f * S);
+        Pill(g, r, Color.FromArgb(46, col));
+        Dot(g, Color.FromArgb(blink ? 255 : 110, col), r.X + 13 * S, cy, 4.5f * S);
         Text(g, time, f, Color.FromArgb(255, 205, 210), new RectangleF(r.X + 24 * S, r.Y, w, r.Height), Mid);
     }
     protected static string Elapsed(TimeSpan t) => $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}";
@@ -364,8 +365,9 @@ sealed class VerifiedPanel : GlassWindow {
     void DrawBadge(Graphics g, RectangleF c, DateTime now, TimeSpan el, bool blink, string sid) {
         float cy = c.Y + c.Height / 2, x = c.X + 8 * S;
         LogoTile(g, new RectangleF(x, cy - 15 * S, 30 * S, 30 * S)); x += 40 * S;
-        Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), x + 4 * S, cy, 4.5f * S); x += 14 * S;
-        Text(g, Elapsed(el), fBadge, Ink, new RectangleF(x, c.Y, 90 * S, c.Height), Mid); x += W(g, "00:00:00", fBadge) + 14 * S;
+        var ps = Recorder.PausedSince;
+        Dot(g, ps != null ? Warn : Color.FromArgb(blink ? 255 : 110, Rec), x + 4 * S, cy, 4.5f * S); x += 14 * S;
+        Text(g, ps != null ? "PAUSED" : Elapsed(el), fBadge, ps != null ? Warn : Ink, new RectangleF(x, c.Y, 90 * S, c.Height), Mid); x += W(g, "00:00:00", fBadge) + 14 * S;
         using var sep = new Pen(Color.FromArgb(30, 255, 255, 255), 1 * S);
         g.DrawLine(sep, x, cy - 11 * S, x, cy + 11 * S); x += 12 * S;
         Text(g, now.ToString("HH:mm:ss.f"), fBadge, Dim, new RectangleF(x, c.Y, 110 * S, c.Height), Mid); x += W(g, "00:00:00.0", fBadge) + 14 * S;
@@ -468,11 +470,12 @@ sealed class RecPill : GlassWindow {
     protected override void OnShown(EventArgs e) { Step(); base.OnShown(e); }
     protected override void Draw(Graphics g, RectangleF c) {
         Card(g, c, 0);
-        var el = DateTime.Now - since; bool blink = (int)(el.TotalMilliseconds / 600) % 2 == 0;
+        var ps = Recorder.PausedSince;
+        var el = DateTime.Now - (ps ?? since); bool blink = (int)(el.TotalMilliseconds / 600) % 2 == 0;
         float cy = c.Y + c.Height / 2;
-        Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), c.X + 17 * S, cy, 4.5f * S);
+        Dot(g, ps != null ? Warn : Color.FromArgb(blink ? 255 : 110, Rec), c.X + 17 * S, cy, 4.5f * S);
         using var f = F(10.5f, FontStyle.Bold); using var m = Mono(12.5f);
-        Text(g, label, f, Color.FromArgb(255, 205, 210), new RectangleF(c.X + 28 * S, c.Y, 80 * S, c.Height), Mid);
+        Text(g, ps != null ? "PAUSED" : label, f, ps != null ? Warn : Color.FromArgb(255, 205, 210), new RectangleF(c.X + 28 * S, c.Y, 80 * S, c.Height), Mid);
         Text(g, Elapsed(el), m, Ink, new RectangleF(c.Right - 86 * S, c.Y, 80 * S, c.Height), Mid);
     }
 }
@@ -495,7 +498,7 @@ public static class Hotkeys {
     }
     public static JsonObject Register(IntPtr h, JsonObject cfg) {
         var r = new JsonObject();
-        foreach (var (id, key) in new[] { (1, "hkClip"), (2, "hkRecord"), (3, "hkPre"), (4, "hkPanel") }) {
+        foreach (var (id, key) in new[] { (1, "hkClip"), (2, "hkRecord"), (3, "hkPre"), (4, "hkPanel"), (5, "hkPause") }) {
             UnregisterHotKey(h, id);
             var s = (string)cfg[key];
             r[key] = Parse(s, out var m, out var vk) && RegisterHotKey(h, id, m | 0x4000 /* no repeat */, vk);

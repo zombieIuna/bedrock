@@ -211,6 +211,7 @@ sealed partial class MainForm : Form {
             menu.Items.Add("Open Bedrock", null, (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
             menu.Items.Add("Save clip", null, (_, _) => Task.Run(() => HotKey(1)));
             menu.Items.Add("Start / stop recording", null, (_, _) => Task.Run(() => HotKey(2)));
+            menu.Items.Add("Pause / resume recording", null, (_, _) => Task.Run(() => { try { TogglePause(null); } catch { } }));
             menu.Items.Add("Verified panel: full / bar / hidden", null, (_, _) => BeginInvoke(CyclePanel));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit", null, (_, _) => { quitting = true; Close(); });
@@ -237,8 +238,21 @@ sealed partial class MainForm : Form {
             if (id == 1) { if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record", Toast.Kind.Warn); return; } Toast.Show(this, "Saving clip…", $"Last {c["bufferMin"]} minutes", Toast.Kind.Rec); Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()); }
             else if (id == 2) { if (Recorder.Recording) StopRec(); else { StartRec("fast", Recorder.GuessGame(), AutoMeta()); Toast.Show(this, "Recording started", $"{c["hkRecord"]} again to stop", Toast.Kind.Rec); } }
             else if (id == 4) Invoke(CyclePanel);
+            else if (id == 5) TogglePause(null);
             else if (id == 3) { if (Recorder.Recording) StopRec(); else { var g = (Store.Settings["rec"]["lastGame"] as JsonObject) ?? Recorder.GuessGame(); StartRec("prerecord", g, AutoMeta()); } }
         } catch (Exception e) { Toast.Show(this, "Couldn't record", e.Message, Toast.Kind.Warn); }
+    }
+    void TogglePause(string reason) {
+        var c = Recorder.Cfg;
+        if (!Recorder.Recording) { Toast.Show(this, "Not recording", "Nothing to pause", Toast.Kind.Info); return; }
+        if (Recorder.PausedSince is DateTime since) {
+            Recorder.Resume();
+            Toast.Show(this, "Recording again", $"Break was {(int)(DateTime.Now - since).TotalMinutes} min · noted in the video", Toast.Kind.Rec);
+        } else {
+            Recorder.Pause(reason);
+            Toast.Show(this, "Paused", $"{c["hkPause"]} to resume · say what the break is for in Bedrock", Toast.Kind.Info);
+        }
+        BeginInvoke(UpdateTray);
     }
     void CyclePanel() {
         if (panel == null || panel.IsDisposed) { Toast.Show(this, "No verified recording running", $"Start one with {Recorder.Cfg["hkPre"]}", Toast.Kind.Info); return; }
@@ -483,7 +497,7 @@ sealed partial class MainForm : Form {
             case "recState": { var st = Recorder.State(); var cfg = (JsonObject)Recorder.Cfg.DeepClone(); cfg.Remove("accountKey"); if (cfg["backup"] is JsonObject bk) bk.Remove("key"); st["cfg"] = cfg; st["hotkeys"] = hkState.DeepClone(); st["game"] = Recorder.GuessGame(); st["roblox"] = Roblox.Current(); return st; }
             case "recSettings": {
                 var c = Recorder.Cfg; bool wasBuffer = (bool?)c["buffer"] ?? false; var oldDir = (string)c["dir"];
-                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "hkPanel" or "panelAuto" or "usernameMode" or "username") c[k] = v?.DeepClone();
+                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "hkPanel" or "hkPause" or "panelAuto" or "usernameMode" or "username") c[k] = v?.DeepClone();
                 Store.SaveSettings();
                 Invoke(RegisterKeys);
                 if ((string)c["dir"] != oldDir) Invoke(MapMedia);
@@ -504,6 +518,9 @@ sealed partial class MainForm : Form {
             case "sessions": return Sessions.All();
             case "sessionUpdate": Sessions.Update((string)m["id"], (JsonObject)m["fields"]); return Sessions.All();
             case "sessionDelete": Sessions.Delete((string)m["id"], (bool?)m["files"] ?? false); return Sessions.All();
+            case "recPause": Recorder.Pause((string)m["reason"]); BeginInvoke(UpdateTray); return Recorder.State();
+            case "recResume": Recorder.Resume(); BeginInvoke(UpdateTray); return Recorder.State();
+            case "recBreakNote": Recorder.BreakReason((string)m["reason"]); return Recorder.State();
             case "accountName": Recorder.NameAccount((string)m["key"], (string)m["name"], true); return Command("recState", new JsonObject());
             case "sessionCopy": return StartJob("Saving a copy", j => {
                 var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == (string)m["id"]) ?? throw new BedrockError("Recording not found.");
