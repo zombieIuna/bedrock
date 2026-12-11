@@ -1,0 +1,135 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    runs-on: macos-15
+    env:
+      VERSION: 1.0.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Build for iPhone (unsigned - SideStore signs it with your Apple ID)
+        run: |
+          cd ios
+          xcodebuild -project Bedrock.xcodeproj -scheme Bedrock -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            MARKETING_VERSION=$VERSION CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build | tail -n 40
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Bedrock.app Payload/
+          zip -qry ../Bedrock.ipa Payload
+          ls -la ../Bedrock.ipa
+
+      - name: SideStore / AltStore source
+        run: |
+          python3 - <<'EOF'
+          import json, os, datetime
+          size = os.path.getsize("Bedrock.ipa")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          v = os.environ["VERSION"]
+          src = {
+            "name": "Bedrock", "identifier": "io.github.zombieiuna.bedrock.source",
+            "subtitle": "Encrypted notes and rocks, synced with Bedrock on your PC.",
+            "iconURL": f"https://raw.githubusercontent.com/{repo}/main/ios/icon.png",
+            "website": f"https://github.com/{repo}", "tintColor": "8a5cf5",
+            "apps": [{
+              "name": "Bedrock", "bundleIdentifier": "io.github.zombieiuna.bedrock", "developerName": repo.split("/")[0],
+              "subtitle": "Your vault, in your pocket.",
+              "localizedDescription": "Encrypted notes (Markdown, tags, links) that sync with Bedrock on your PC over a pinned, end-to-end encrypted link; every rock with its hashes and share-link safety; on-device SHA-256 checks.",
+              "iconURL": f"https://raw.githubusercontent.com/{repo}/main/ios/icon.png", "tintColor": "8a5cf5", "category": "utilities",
+              "versions": [{
+                "version": v, "buildVersion": os.environ["GITHUB_RUN_NUMBER"], "date": datetime.date.today().isoformat(),
+                "localizedDescription": f"Build {os.environ['GITHUB_RUN_NUMBER']} from {os.environ['GITHUB_SHA'][:7]}.",
+                "downloadURL": f"https://github.com/{repo}/releases/download/ios-latest/Bedrock.ipa",
+                "size": size, "minOSVersion": "17.0"
+              }],
+              "appPermissions": {"entitlements": [], "privacy": {
+                "NSCameraUsageDescription": "Scan the pairing QR code on your PC.",
+                "NSFaceIDUsageDescription": "Unlock your notes and rocks.",
+                "NSLocalNetworkUsageDescription": "Connect to Bedrock on your PC."}}
+            }],
+            "news": []
+          }
+          json.dump(src, open("apps.json", "w"), indent=2)
+          EOF
+
+      - name: Screenshots in the simulator (demo data)
+        continue-on-error: true
+        run: |
+          cd ios
+          xcodebuild -project Bedrock.xcodeproj -scheme Bedrock -configuration Debug -sdk iphonesimulator \
+            -derivedDataPath sim CODE_SIGNING_ALLOWED=NO build | tail -n 5
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone 16 Pro') or x['name'].startswith('iPhone 1')][-1])")
+          xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl install "$UDID" sim/Build/Products/Debug-iphonesimulator/Bedrock.app
+          mkdir -p ../shots
+          shot() { xcrun simctl launch --terminate-running-process "$UDID" io.github.zombieiuna.bedrock -demo "$@"; sleep 7; xcrun simctl io "$UDID" screenshot "../shots/$1$2$3.png"; }
+          shot -tab 0
+          shot -tab 1
+          shot -tab 2
+          shot -tab 3
+          shot -note -tab 0
+          shot -note -read
+          shot -pair -tab 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios
+          path: |
+            Bedrock.ipa
+            apps.json
+            shots/
+
+      - name: Publish (release "ios-latest")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --prerelease --title "Bedrock for iPhone (latest)" \
+            --notes "Install with SideStore: add the source https://github.com/${GITHUB_REPOSITORY}/releases/download/ios-latest/apps.json or open Bedrock.ipa in SideStore."
+          gh release upload ios-latest Bedrock.ipa apps.json --clobber
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build
+        run: dotnet publish bedrock.csproj -c Release -r win-x64 --self-contained false -o out
+      - name: Crypto self-test (RFC vectors, round trips, tamper checks)
+        shell: pwsh
+        run: |
+          $p = Start-Process out\Bedrock.exe -ArgumentList '--selftest', "$PWD\selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt | Select-Object -First 5
+          if ($p.ExitCode -ne 0) { Get-Content selftest.txt; exit 1 }
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path out\* -DestinationPath Bedrock-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Bedrock-windows.zip
+      - name: Publish (release "windows-latest")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release view windows-latest >/dev/null 2>&1 || gh release create windows-latest --prerelease --title "Bedrock for Windows (latest)" \
+            --notes "Needs the .NET 10 Desktop Runtime and WebView2 (built into Windows 11, and installed on most Windows 10 PCs). Unzip and run Bedrock.exe."
+          gh release upload windows-latest Bedrock-windows.zip --clobber

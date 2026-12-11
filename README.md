@@ -1,0 +1,81 @@
+<p align="center"><img src="ios/icon.png" width="120" alt="Bedrock"></p>
+
+# Bedrock
+
+Encrypt anything with a chain you design, keep it on as many clouds and drives as you like, find it again by its
+hash, and keep your notes in the same encrypted vault, on your PC and on your iPhone.
+
+- **Chains**: build your own encryption recipe from published, tested standards. Russian GOST by default
+  (Kuznyechik, Magma, Streebog), plus AES, Serpent, Twofish, Camellia and ChaCha20, with Argon2id, scrypt or PBKDF2
+  key stretching. Each chain gets an honest rating: guessing time for 1,000 GPUs, speed and unlock time on your PC.
+- **`.rock` files**: chunked and authenticated (any change, cut or swap is caught before a byte is written),
+  optional size padding, optional detached recipe or a chain secret as a second factor.
+- **Clouds**: Google Drive, MEGA, OneDrive, Dropbox, Proton Drive, B2, S3/R2, WebDAV, SFTP, USB drives (via rclone).
+  One encryption pass streams to all of them with no local copy. You choose whether to update old copies or keep
+  timestamped versions. Share links are rated for what they leak (a Drive link shows your Gmail).
+- **Game recordings**: cut/edit detection (picture and sound jumping together), game and version detection
+  (Minecraft/Prism, Roblox), your own timestamps and notes, and an optional RFC 3161 trusted timestamp.
+- **Notes**: Obsidian-style Markdown notes with folders, tags, `[[links]]`, backlinks, tasks, split view and instant
+  search. Import from Notesnook, Notion, Obsidian, or text and HTML files. Encrypted on disk.
+- **iPhone app**: notes (synced both ways), every rock with its hashes and share links, and on-device SHA-256
+  checks. Pairs with one QR scan.
+
+## Security model (honest version)
+
+| Where | What protects it |
+|---|---|
+| Files you lock | Your chain: every layer has its own HKDF-Streebog key, and every chunk is MAC'd. Safety rests on the key, never on keeping the recipe secret. |
+| Everything Bedrock stores on the PC | One random 256-bit vault key, AES-256-GCM. The key is wrapped by Windows (DPAPI) or by your app password (Argon2id). Cloud logins use rclone's own config encryption with a vault-derived password. |
+| Bedrock while running (Windows) | Process DACLs, so other programs, even ones running as you, can't read or write its memory or its WebView2 helpers. DLL loading is limited to system and app folders, AppInit/global-hook injection is off, the window can be excluded from screen capture, and the data folder is readable by you only. **An administrator or kernel-level code can still get in**; nothing in user mode can stop that. |
+| Phone link | TLS with the PC's certificate pinned from the QR code (no CA involved), a one-time pairing code, and a random per-phone token (only its hash is stored). Works on home Wi-Fi or through your own domain and forwarded port. |
+| iPhone | The iOS sandbox, plus an AES-GCM sealed store whose key is in the Keychain (this device only, never backed up). Data Protection *Complete* keeps it unreadable while the phone is locked. Optional Face ID lock, and a privacy cover in the app switcher. |
+
+Kuznyechik and Magma are implemented from RFC 7801 and RFC 8891 and checked against their test vectors on every
+build. They are table-driven, not constant-time: fine for files at rest, but don't reuse them in a network server.
+
+## Windows
+
+Needs the .NET 10 SDK and WebView2 (built into Windows 11, and on most Windows 10 PCs).
+
+```
+dotnet build            # -> bin\Bedrock.exe (the UI is read from .\ui, so UI edits need only a restart)
+bin\Bedrock.exe --selftest result.txt --bench
+```
+
+Or download `Bedrock-windows.zip` from the **windows-latest** release. Bedrock registers `.rock` and `.chain` for
+your account the first time it runs. For clouds, Bedrock offers to install rclone (winget) and, for recording
+checks, FFmpeg.
+
+## iPhone (SideStore)
+
+The app is built unsigned by GitHub Actions on a Mac (`.github/workflows/build.yml`); SideStore signs it with
+your Apple ID.
+
+1. In SideStore: **Sources → +** and add
+   `https://github.com/zombieIuna/bedrock/releases/download/ios-latest/apps.json`
+   (or download `Bedrock.ipa` from the **ios-latest** release and open it with SideStore).
+2. On the PC: **Phone → Pair your iPhone**. On the iPhone: open Bedrock → **Scan** (the Camera app works too).
+
+Free Apple IDs allow 3 sideloaded apps (SideStore counts as one), and SideStore refreshes them every 7 days.
+
+To build yourself on a Mac: `brew install xcodegen && cd ios && xcodegen generate`, then open `Bedrock.xcodeproj`.
+
+## Layout
+
+```
+src/        C# app (WinForms + WebView2): Gost.cs, Rock.cs (format), Vault.cs, Harden.cs, Sync.cs, Cloud.cs, Game.cs ...
+ui/         the PC interface (plain HTML/CSS/JS); ui/vendor = marked, DOMPurify, turndown (licenses inside)
+ios/        SwiftUI iPhone app (XcodeGen project.yml)
+tests/      crypto self-test harness (dotnet run -c Release -- bench)
+```
+
+## .rock format v1
+
+```
+"ROCK" | version | flags (1 = detached) | salt
+public JSON (KDF steps and what's needed to unlock; "{}" when detached)
+header IV | sealed header (Kuznyechik-CTR: layers + IVs, MAC, chunk size, sizes, metadata) | header tag (HMAC-Streebog-512)
+chunks: ciphertext | tag = HMAC(macKey, headerTag | index | final | ciphertext)
+```
+
+The Rock ID is the plain SHA-256 of the whole `.rock` file, so any device can check it.

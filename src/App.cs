@@ -1,0 +1,846 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Win32;
+
+namespace Bedrock;
+
+static class Program {
+    const string PipeName = "Bedrock.Open";
+
+    [STAThread]
+    static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "--selftest") {
+            var outp = args.FirstOrDefault(a => a.EndsWith(".txt")) ?? Path.Combine(Path.GetTempPath(), "bedrock-selftest.txt");
+            try { File.WriteAllText(outp, SelfTest.Run(args.Contains("--bench"))); return 0; } catch (Exception e) { File.WriteAllText(outp, e.ToString()); return 1; }
+        }
+        if (args.Length > 0 && args[0] == "--register") { Assoc.Register(); return 0; }
+        Harden.Early();
+        string path = args.FirstOrDefault(a => !a.StartsWith("--"));
+        using var mutex = new Mutex(true, @"Local\Bedrock.App", out bool first);
+        if (!first) {
+            try { using var c = new NamedPipeClientStream(".", PipeName, PipeDirection.Out); c.Connect(1500); var b = Encoding.UTF8.GetBytes(path ?? ""); c.Write(b); } catch { }
+            return 0;
+        }
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.EnableVisualStyles();
+        Directory.CreateDirectory(Store.Dir);
+        Harden.LockFolder(Store.Dir);
+        if (Vault.Init()) MainForm.AfterUnlock();
+        try { Assoc.Register(); } catch { }
+        Application.Run(new MainForm(path, PipeName));
+        Sync.Stop();
+        return 0;
+    }
+}
+
+static class Assoc {
+    [DllImport("shell32.dll")] static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);
+    public static void Register() {
+        var exe = Environment.ProcessPath;
+        var ico = Path.Combine(AppContext.BaseDirectory, "bedrock.ico");
+        if (!File.Exists(ico)) ico = exe;
+        bool changed = false;
+        void Set(string ext, string prog, string desc) {
+            using var cls = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + prog);
+            var cmd = $"\"{exe}\" \"%1\"";
+            using (var c = cls.CreateSubKey(@"shell\open\command")) if ((string)c.GetValue("") != cmd) { c.SetValue("", cmd); changed = true; }
+            cls.SetValue("", desc);
+            using (var i = cls.CreateSubKey("DefaultIcon")) i.SetValue("", ico);
+            using var e = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ext);
+            if ((string)e.GetValue("") != prog) { e.SetValue("", prog); changed = true; }
+        }
+        Set(".rock", "Bedrock.Rock", "Bedrock encrypted file");
+        Set(".chain", "Bedrock.Chain", "Bedrock chain (encryption recipe)");
+        if (changed) SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+
+sealed class Job {
+    public string Id = Guid.NewGuid().ToString("n")[..10];
+    public string Title;
+    public CancellationTokenSource Cts = new();
+    public long LastPost;
+}
+
+sealed partial class MainForm : Form {
+    readonly WebView2 web = new();
+    CoreWebView2 core;
+    readonly string startPath, pipeName;
+    readonly ConcurrentDictionary<string, Job> jobs = new();
+    string uiDir;
+
+    public MainForm(string path, string pipe) {
+        startPath = path; pipeName = pipe;
+        Text = "Bedrock";
+        BackColor = Color.FromArgb(30, 30, 30);
+        MinimumSize = new Size(820, 520);
+        StartPosition = FormStartPosition.CenterScreen;
+        var wa = Screen.PrimaryScreen.WorkingArea;
+        Size = new Size(Math.Min(wa.Width - 40, Math.Max(1100, wa.Width * 3 / 4)), Math.Min(wa.Height - 40, Math.Max(720, wa.Height * 4 / 5)));
+        try { Icon = new Icon(Path.Combine(AppContext.BaseDirectory, "bedrock.ico")); } catch { }
+        web.DefaultBackgroundColor = BackColor;
+        web.Dock = DockStyle.Fill;
+        Controls.Add(web);
+        ApplyPadding();
+        Load += async (_, _) => await Init();
+        Resize += (_, _) => { ApplyPadding(); Post(new JsonObject { ["type"] = "max", ["max"] = WindowState == FormWindowState.Maximized }); };
+        ListenPipe();
+    }
+
+    // ---------- frameless window that still snaps/resizes (same approach as WLE Files) ----------
+    const int Grip = 5;
+    void ApplyPadding() => Padding = WindowState == FormWindowState.Maximized ? Padding.Empty : new Padding(Grip);
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.Style |= 0x00040000 | 0x00020000 | 0x00010000 | 0x00080000 | 0x00C00000; return cp; } }
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        int dark = 1; N.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
+        var m = new N.MARGINS { l = 1, r = 1, t = 1, b = 1 }; N.DwmExtendFrameIntoClientArea(Handle, ref m);
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x83 && m.WParam != IntPtr.Zero) {
+            if (WindowState == FormWindowState.Maximized) {
+                var p = Marshal.PtrToStructure<N.NCCALCSIZE_PARAMS>(m.LParam);
+                var wa = Screen.FromHandle(Handle).WorkingArea;
+                p.r0 = new N.RECT { l = wa.Left, t = wa.Top, r = wa.Right, b = wa.Bottom };
+                Marshal.StructureToPtr(p, m.LParam, false);
+            }
+            m.Result = IntPtr.Zero; return;
+        }
+        if (m.Msg == 0x84 && WindowState != FormWindowState.Maximized) {
+            var pt = PointToClient(new Point((short)(m.LParam.ToInt64() & 0xFFFF), (short)((m.LParam.ToInt64() >> 16) & 0xFFFF)));
+            bool l = pt.X < Grip, r = pt.X >= ClientSize.Width - Grip, t = pt.Y < Grip, b = pt.Y >= ClientSize.Height - Grip;
+            m.Result = (IntPtr)(t && l ? 13 : t && r ? 14 : b && l ? 16 : b && r ? 17 : l ? 10 : r ? 11 : t ? 12 : b ? 15 : 1);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    void ListenPipe() {
+        new Thread(() => {
+            while (true) {
+                try {
+                    using var s = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
+                    s.WaitForConnection();
+                    using var r = new StreamReader(s);
+                    var p = r.ReadToEnd();
+                    BeginInvoke(() => {
+                        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                        Activate();
+                        if (p.Length > 0) Post(new JsonObject { ["type"] = "open", ["path"] = p });
+                    });
+                } catch { Thread.Sleep(500); }
+            }
+        }) { IsBackground = true }.Start();
+    }
+
+    async Task Init() {
+        var dbg = Environment.GetEnvironmentVariable("BEDROCK_DEBUG_PORT"); // testing only
+        var opts = new CoreWebView2EnvironmentOptions("--disable-features=msSmartScreenProtection,msWebOOUI --disable-background-networking" + (int.TryParse(dbg, out var port) ? $" --remote-debugging-port={port}" : ""));
+        var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Store.Dir, "webview"), opts);
+        var co = env.CreateCoreWebView2ControllerOptions();
+        co.IsInPrivateModeEnabled = true; // no profile data (cache, storage) left on disk
+        await web.EnsureCoreWebView2Async(env, co);
+        core = web.CoreWebView2;
+        // lock down every helper as it appears (rclone/ffprobe children included - they can carry tokens/paths)
+        void Guard() { try { Harden.ProtectPids(Harden.Descendants().Concat(env.GetProcessInfos().Select(p => p.ProcessId)).Distinct()); } catch { } }
+        Guard(); env.ProcessInfosChanged += (_, _) => { Guard(); Task.Delay(1500).ContinueWith(_ => Guard()); };
+        var guardTimer = new System.Windows.Forms.Timer { Interval = 5000 }; guardTimer.Tick += (_, _) => Task.Run(Guard); guardTimer.Start();
+        Harden.CaptureShield(Handle, (bool?)Store.Boot()["captureShield"] ?? true);
+        Vault.Locked += () => { Store.Unload(); Post(new JsonObject { ["type"] = "locked" }); };
+        Sync.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
+        Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock && Vault.Unlocked && ((bool?)Store.Settings["lockWithWindows"] ?? true) && Vault.HasPassword) Vault.Lock(); };
+        FormClosing += (_, _) => { try { if ((bool?)Store.Settings["clearTempOnExit"] ?? true) { var d = Path.Combine(Store.TempDir, "out"); if (Directory.Exists(d)) Directory.Delete(d, true); } } catch { } };
+        var st = core.Settings;
+        st.AreDefaultContextMenusEnabled = false; st.IsStatusBarEnabled = false; st.IsZoomControlEnabled = false;
+        st.IsGeneralAutofillEnabled = false; st.IsPasswordAutosaveEnabled = false; st.AreBrowserAcceleratorKeysEnabled = false;
+        st.AreDevToolsEnabled = true;
+        uiDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "ui"));
+        if (!Directory.Exists(uiDir)) uiDir = Path.Combine(AppContext.BaseDirectory, "ui");
+        core.SetVirtualHostNameToFolderMapping("bedrock.app", uiDir, CoreWebView2HostResourceAccessKind.Deny);
+        core.WebMessageReceived += OnMessage;
+        core.NewWindowRequested += (_, e) => { e.Handled = true; Open(e.Uri); };
+        core.NavigationStarting += (_, e) => { if (!e.Uri.StartsWith("https://bedrock.app/")) { e.Cancel = true; Open(e.Uri); } };
+        core.Navigate("https://bedrock.app/index.html");
+    }
+
+    static void Open(string uri) { if (uri.StartsWith("https://") || uri.StartsWith("http://")) Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); }
+
+    void Post(JsonNode o) {
+        var json = o.ToJsonString();
+        if (IsDisposed) return;
+        if (InvokeRequired) BeginInvoke(() => core?.PostWebMessageAsJson(json)); else core?.PostWebMessageAsJson(json);
+    }
+    void Reply(JsonNode id, bool ok, JsonNode data, string error = null) =>
+        Post(new JsonObject { ["type"] = "reply", ["id"] = id?.DeepClone(), ["ok"] = ok, ["data"] = data, ["error"] = error });
+
+    void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e) {
+        JsonObject msg;
+        try { msg = JsonNode.Parse(e.WebMessageAsJson) as JsonObject; } catch { return; }
+        if (msg == null) return;
+        string cmd = (string)msg["cmd"]; var id = msg["_rid"]; // request id (commands use "id" for rocks/chains)
+        var dropped = new JsonArray();
+        if (e.AdditionalObjects != null) foreach (var o in e.AdditionalObjects) if (o is CoreWebView2File f) dropped.Add(f.Path);
+        try {
+            switch (cmd) {
+                case "drag": N.ReleaseCapture(); N.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); return;
+                case "min": WindowState = FormWindowState.Minimized; return;
+                case "max": WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized; return;
+                case "close": Close(); return;
+                case "dropped": Reply(id, true, dropped); return;
+                case "copy": Clipboard.SetText((string)msg["text"]); Reply(id, true, null); return;
+                case "pickFiles": {
+                    using var d = new OpenFileDialog { Multiselect = (bool?)msg["multi"] ?? true, Filter = (string)msg["filter"] ?? "All files|*.*", Title = (string)msg["title"] ?? "Pick files" };
+                    Reply(id, true, d.ShowDialog(this) == DialogResult.OK ? new JsonArray(d.FileNames.Select(x => (JsonNode)x).ToArray()) : new JsonArray()); return;
+                }
+                case "pickFolder": {
+                    using var d = new FolderBrowserDialog { Description = (string)msg["title"] ?? "Pick a folder", UseDescriptionForTitle = true };
+                    Reply(id, true, d.ShowDialog(this) == DialogResult.OK ? d.SelectedPath : null); return;
+                }
+                case "pickSave": {
+                    using var d = new SaveFileDialog { FileName = (string)msg["name"] ?? "", Filter = (string)msg["filter"] ?? "All files|*.*", Title = (string)msg["title"] ?? "Save" };
+                    Reply(id, true, d.ShowDialog(this) == DialogResult.OK ? d.FileName : null); return;
+                }
+                case "reveal": { var p = (string)msg["path"]; if (File.Exists(p)) Process.Start("explorer.exe", $"/select,\"{p}\""); else if (Directory.Exists(p)) Process.Start("explorer.exe", $"\"{p}\""); Reply(id, true, null); return; }
+                case "openPath": { var p = (string)msg["path"]; if (File.Exists(p) || Directory.Exists(p)) Process.Start(new ProcessStartInfo(p) { UseShellExecute = true }); Reply(id, true, null); return; }
+                case "openUrl": Open((string)msg["url"]); Reply(id, true, null); return;
+                case "ready":
+                    if (!string.IsNullOrEmpty(startPath)) Post(new JsonObject { ["type"] = "open", ["path"] = startPath });
+                    return;
+            }
+        } catch (Exception ex) { Reply(id, false, null, ex.Message); return; }
+        Task.Run(() => {
+            try { Reply(id, true, Command(cmd, msg)); }
+            catch (BedrockError ex) { Reply(id, false, null, ex.Message); }
+            catch (Exception ex) { Store.Log(cmd + ": " + ex); Reply(id, false, null, ex.Message); }
+        });
+    }
+
+    // ---------- jobs ----------
+    JsonObject StartJob(string title, Func<Job, JsonNode> work) {
+        var j = new Job { Title = title };
+        jobs[j.Id] = j;
+        Post(new JsonObject { ["type"] = "job", ["id"] = j.Id, ["title"] = title, ["state"] = "running", ["stage"] = "Starting" });
+        Task.Run(() => {
+            try {
+                var r = work(j);
+                Post(new JsonObject { ["type"] = "job", ["id"] = j.Id, ["title"] = title, ["state"] = "done", ["result"] = r });
+            } catch (OperationCanceledException) {
+                Post(new JsonObject { ["type"] = "job", ["id"] = j.Id, ["title"] = title, ["state"] = "cancelled" });
+            } catch (Exception ex) {
+                if (ex is not BedrockError) Store.Log(title + ": " + ex);
+                Post(new JsonObject { ["type"] = "job", ["id"] = j.Id, ["title"] = title, ["state"] = "error", ["error"] = ex is AggregateException a ? a.InnerException?.Message : ex.Message });
+            } finally { jobs.TryRemove(j.Id, out _); }
+        });
+        return new JsonObject { ["job"] = j.Id };
+    }
+    void Progress(Job j, string stage, long done = 0, long total = 0, bool force = false) {
+        long now = Environment.TickCount64;
+        if (!force && now - j.LastPost < 120 && done < total) return;
+        j.LastPost = now;
+        Post(new JsonObject { ["type"] = "job", ["id"] = j.Id, ["title"] = j.Title, ["state"] = "running", ["stage"] = stage, ["done"] = done, ["total"] = total });
+    }
+
+    static KeyMaterial Keys(JsonObject m) {
+        var k = new KeyMaterial { Password = (string)m["password"] ?? "" };
+        if (m["keyfiles"] is JsonArray a) foreach (var f in a) k.Keyfiles.Add((string)f);
+        return k;
+    }
+    static JsonNode ChainNode(Recipe r) {
+        var n = JsonNode.Parse(r.ToJson()) as JsonObject;
+        n["hasPepper"] = r.Pepper != null; n.Remove("pepper");
+        return n;
+    }
+    static JsonObject bench;
+
+    public static void AfterUnlock() {
+        Store.Load();
+        Cloud.EnsureEncrypted();
+        try { if ((bool?)Store.Settings["sync"]?["enabled"] == true) Sync.Start(); } catch (Exception e) { Store.Log("sync: " + e.Message); }
+    }
+
+    static readonly HashSet<string> OpenWhileLocked = new() { "init", "unlock", "unlockWindows", "security" };
+
+    JsonNode Command(string cmd, JsonObject m) {
+        if (!Vault.Unlocked && !OpenWhileLocked.Contains(cmd)) throw new BedrockError("LOCKED:Bedrock is locked.");
+        switch (cmd) {
+            case "unlock":
+                if (!Vault.TryUnlock((string)m["password"] ?? "")) throw new BedrockError("Wrong password.");
+                AfterUnlock(); return true;
+            case "unlockWindows":
+                if (!Vault.Init()) throw new BedrockError("Windows can't open this vault - it needs the password.");
+                AfterUnlock(); return true;
+            case "lock": Vault.Lock(); return true;
+            case "setPassword": Vault.SetPassword((string)m["password"], (bool?)m["keepWindows"] ?? false); return Security();
+            case "removePassword": Vault.SetPassword(null, true); return Security();
+            case "security": return Security();
+            case "captureShield": { bool on = (bool)m["on"]; Store.Settings["captureShield"] = on; Store.SaveSettings(); Invoke(() => Harden.CaptureShield(Handle, on)); return Security(); }
+            // ---- notes ----
+            case "notes": return new JsonArray(Store.Notes.Values.Where(n => (bool?)n["deleted"] != true).Select(n => (JsonNode)n.DeepClone()).ToArray());
+            case "noteSave": {
+                var n = (JsonObject)m["note"].DeepClone();
+                n["updated"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                n["created"] ??= n["updated"].DeepClone();
+                return Store.SaveNote(n).DeepClone();
+            }
+            case "notesSaveMany": {
+                int c = 0;
+                foreach (var x in ((JsonArray)m["notes"]).OfType<JsonObject>()) { var n = (JsonObject)x.DeepClone(); n["updated"] ??= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); n["created"] ??= n["updated"].DeepClone(); Store.SaveNote(n); c++; }
+                return c;
+            }
+            case "noteDelete": Store.DeleteNote((string)m["id"]); return true;
+            case "importScan": return Importer.Scan(((JsonArray)m["paths"]).Select(x => (string)x));
+            case "noteExport": {
+                var dir = (string)m["dir"]; Directory.CreateDirectory(dir); int c = 0;
+                foreach (var id in ((JsonArray)m["ids"]).Select(x => (string)x)) {
+                    if (!Store.Notes.TryGetValue(id, out var n) || (bool?)n["deleted"] == true) continue;
+                    var sub = ((string)n["folder"] ?? "").Replace('/', Path.DirectorySeparatorChar).Trim(Path.DirectorySeparatorChar);
+                    var d = Path.Combine(dir, string.Join(Path.DirectorySeparatorChar, sub.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Select(Safe)));
+                    Directory.CreateDirectory(d);
+                    var fm = new StringBuilder("---\n");
+                    fm.Append($"title: \"{((string)n["title"] ?? "").Replace("\"", "\\\"")}\"\n");
+                    if (n["tags"] is JsonArray tg && tg.Count > 0) fm.Append("tags: [" + string.Join(", ", tg.Select(t => (string)t)) + "]\n");
+                    fm.Append($"created: {DateTimeOffset.FromUnixTimeMilliseconds((long?)n["created"] ?? 0):s}\nupdated: {DateTimeOffset.FromUnixTimeMilliseconds((long?)n["updated"] ?? 0):s}\n---\n\n");
+                    File.WriteAllText(Unique(Path.Combine(d, Safe((string)n["title"] ?? "Untitled") + ".md")), fm + ((string)n["body"] ?? ""));
+                    c++;
+                }
+                return c;
+            }
+            // ---- phone link ----
+            case "syncSettings": {
+                var sy = (JsonObject)Store.Settings["sync"];
+                foreach (var k in new[] { "enabled", "port", "host", "extPort" }) if (m[k] != null) sy[k] = m[k].DeepClone();
+                Store.SaveSettings();
+                if ((bool?)sy["enabled"] == true) Sync.Start(); else Sync.Stop();
+                return SyncState();
+            }
+            case "syncState": return SyncState();
+            case "pairStart": {
+                var p = Sync.NewPairing();
+                Store.Settings["sync"]["enabled"] = true; Store.SaveSettings();
+                p["qr"] = Qr((string)p["link"], true); p["state"] = SyncState();
+                return p;
+            }
+            case "deviceForget": Sync.Forget((string)m["id"]); return SyncState();
+            case "init": {
+                if (!Vault.Unlocked) return new JsonObject { ["locked"] = true, ["boot"] = Store.Boot(), ["hasPassword"] = Vault.HasPassword, ["hasWindows"] = Vault.HasWindows };
+                return InitData();
+            }
+        }
+        return Command2(cmd, m);
+    }
+
+    static JsonObject Security() {
+        var r = Harden.Report();
+        r["vaultPassword"] = Vault.HasPassword; r["vaultWindows"] = Vault.HasWindows; r["unlocked"] = Vault.Unlocked;
+        r["rcloneEncrypted"] = !File.Exists(Store.RcloneConf) || (File.ReadLines(Store.RcloneConf).FirstOrDefault() ?? "").StartsWith("# Encrypted") || new FileInfo(Store.RcloneConf).Length == 0;
+        return r;
+    }
+    static JsonObject SyncState() {
+        var sy = (JsonObject)Store.Settings["sync"];
+        return new JsonObject { ["running"] = Sync.Running, ["settings"] = sy.DeepClone(), ["lan"] = new JsonArray(Sync.LanIps().Select(x => (JsonNode)x).ToArray()), ["devices"] = Sync.DeviceList(), ["fingerprint"] = Sync.Running ? Sync.Fingerprint : null };
+    }
+
+    JsonNode InitData() {
+        {
+            {
+                bench = Store.Settings["bench"] as JsonObject;
+                if (bench == null) Task.Run(() => { bench = Rating.Bench(); Store.Settings["bench"] = bench.DeepClone(); Store.SaveSettings(); Post(new JsonObject { ["type"] = "bench", ["bench"] = bench.DeepClone() }); });
+                return new JsonObject {
+                    ["settings"] = Store.Settings.DeepClone(), ["index"] = new JsonArray(Store.Index.Select(e => (JsonNode)Slim(e)).ToArray()),
+                    ["chains"] = new JsonArray(Store.Chains().Select(ChainNode).ToArray()),
+                    ["ciphers"] = JsonSerializer.SerializeToNode(Ciphers.All.Values.ToList(), Recipe.Json), ["macs"] = JsonSerializer.SerializeToNode(Macs.All),
+                    ["kinds"] = Cloud.Kinds.DeepClone(), ["disks"] = Store.Disks(), ["entropy"] = Entropy.Events,
+                    ["tools"] = new JsonObject { ["rclone"] = Cloud.Exe != null, ["ffprobe"] = Game.FfProbe != null },
+                    ["dataDir"] = Store.Dir, ["user"] = Environment.UserName, ["cores"] = Environment.ProcessorCount,
+                    ["notes"] = new JsonArray(Store.Notes.Values.Where(n => (bool?)n["deleted"] != true).Select(n => (JsonNode)n.DeepClone()).ToArray()),
+                    ["security"] = Security(), ["sync"] = SyncState(),
+                };
+            }
+        }
+    }
+
+    JsonNode Command2(string cmd, JsonObject m) {
+        switch (cmd) {
+            case "remotes": return Cloud.Remotes();
+            case "disks": return Store.Disks();
+            case "settingsSave": {
+                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "theme" or "tempDir" or "replaceOld" or "notarize" or "tsaUrl" or "defaultTargets" or "defaultChain" or "sidebar" or "clearTempOnExit" or "lockWithWindows" or "autoLockMin" or "notes" or "sideMode") Store.Settings[k] = v?.DeepClone();
+                Store.SaveSettings(); return Store.Settings.DeepClone();
+            }
+            // ---- chains ----
+            case "chains": return new JsonArray(Store.Chains().Select(ChainNode).ToArray());
+            case "chainSave": {
+                var incoming = Recipe.FromJson(m["chain"].ToJsonString());
+                var old = Store.Chains().FirstOrDefault(c => c.Id == incoming.Id);
+                // the pepper never travels to the page; keep it unless the page asked for a new one / none
+                var pep = (string)m["pepper"];
+                incoming.Pepper = pep == "new" ? Convert.ToBase64String(Entropy.Get(32)) : pep == "none" ? null : old?.Pepper;
+                Store.SaveChain(incoming);
+                return new JsonArray(Store.Chains().Select(ChainNode).ToArray());
+            }
+            case "chainDelete": Store.DeleteChain((string)m["id"]); return new JsonArray(Store.Chains().Select(ChainNode).ToArray());
+            case "chainExport": File.WriteAllText((string)m["path"], Store.Chain((string)m["id"]).ToJson()); return true;
+            case "chainImport": {
+                var r = Recipe.FromJson(File.ReadAllText((string)m["path"]));
+                r.Validate(); Store.SaveChain(r); return ChainNode(r);
+            }
+            case "rate": {
+                var r = Recipe.FromJson(m["chain"].ToJsonString());
+                var stored = Store.Chains().FirstOrDefault(c => c.Id == r.Id);
+                var pep = (string)m["pepper"];
+                r.Pepper = pep == "new" ? "x" : pep == "none" ? null : stored?.Pepper;
+                double bits = m["password"] == null ? -1 : Rating.PasswordBits((string)m["password"]);
+                return Rating.Rate(r, bits, (int?)m["keyfiles"] ?? 0, (bool?)m["apart"] ?? true, bench ?? Store.Settings["bench"] as JsonObject);
+            }
+            case "pwBits": return Math.Round(Rating.PasswordBits((string)m["password"] ?? ""));
+            // ---- randomness ----
+            case "entropyAdd": Entropy.Add(Convert.FromBase64String((string)m["data"])); return Entropy.Events;
+            case "keyfileNew": {
+                var p = (string)m["path"]; int n = Math.Clamp((int?)m["bytes"] ?? 64, 32, 4096);
+                File.WriteAllBytes(p, Entropy.Get(n));
+                return new JsonObject { ["path"] = p, ["synced"] = p.Contains("OneDrive", StringComparison.OrdinalIgnoreCase) || p.Contains("Google Drive", StringComparison.OrdinalIgnoreCase) || p.Contains("Dropbox", StringComparison.OrdinalIgnoreCase) };
+            }
+            case "passGen": return PassGen((string)m["kind"], (int?)m["n"] ?? 0);
+            // ---- index ----
+            case "index": return new JsonArray(Store.Index.Select(e => (JsonNode)Slim(e)).ToArray());
+            case "entry": return Store.Entry((string)m["id"])?.DeepClone();
+            case "entryUpdate": {
+                var e = Store.Entry((string)m["id"]) ?? throw new BedrockError("Not in the index.");
+                foreach (var (k, v) in (JsonObject)m["fields"]) if (k is "name" or "notes" or "tags" or "pinned") e[k] = v?.DeepClone();
+                Store.Upsert(e); return Slim(e);
+            }
+            case "entryForget": { Store.Index.RemoveAll(x => (string)x["id"] == (string)m["id"]); Store.SaveIndex(); return true; }
+            case "entryDelete": return StartJob("Deleting", j => DeleteEntry(j, (string)m["id"]));
+            case "lookup": return Lookup((string)m["q"] ?? "", (bool?)m["clouds"] ?? false);
+            // ---- files ----
+            case "peek": {
+                using var s = File.OpenRead((string)m["path"]);
+                var p = Rock.Peek(s);
+                var known = Store.Index.FirstOrDefault(x => (x["locations"] as JsonArray)?.Any(l => (string)l?["path"] == (string)m["path"]) == true);
+                return new JsonObject { ["detached"] = p.Detached, ["public"] = p.Public.DeepClone(), ["size"] = new FileInfo((string)m["path"]).Length, ["known"] = (string)known?["id"] };
+            }
+            case "sizeOf": {
+                long total = 0; int files = 0;
+                foreach (var it in Pack.Collect(((JsonArray)m["paths"]).Select(x => (string)x))) if (!it.Dir) { total += it.Size; files++; }
+                return new JsonObject { ["size"] = total, ["files"] = files };
+            }
+            case "encrypt": return StartJob("Encrypting " + ((string)m["name"] ?? "files"), j => Encrypt(j, m));
+            case "decrypt": return StartJob("Decrypting", j => Decrypt(j, m, true));
+            case "unlockInfo": return StartJob("Unlocking", j => Decrypt(j, m, false));
+            case "cancel": if (jobs.TryGetValue((string)m["job"], out var jb)) jb.Cts.Cancel(); return true;
+            case "tempList": {
+                var d = Path.Combine(Store.TempDir, "out");
+                var a = new JsonArray();
+                if (Directory.Exists(d)) foreach (var x in new DirectoryInfo(d).EnumerateFileSystemInfos()) {
+                    long sz = x is FileInfo fi ? fi.Length : ((DirectoryInfo)x).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
+                    a.Add(new JsonObject { ["path"] = x.FullName, ["name"] = x.Name, ["size"] = sz, ["time"] = x.LastWriteTime.ToString("s") });
+                }
+                return new JsonObject { ["dir"] = d, ["items"] = a, ["free"] = Store.FreeOn(Store.TempDir) };
+            }
+            case "tempClear": {
+                var d = Path.Combine(Store.TempDir, "out");
+                if (m["path"] != null) { var p = Path.GetFullPath((string)m["path"]); if (!p.StartsWith(Path.GetFullPath(d) + "\\")) throw new BedrockError("Not a temp item."); if (File.Exists(p)) File.Delete(p); else Directory.Delete(p, true); }
+                else if (Directory.Exists(d)) Directory.Delete(d, true);
+                return true;
+            }
+            // ---- clouds ----
+            case "remoteAdd": return StartJob("Adding " + (string)m["name"], j => { Cloud.Add((string)m["type"], (string)m["name"], m["fields"] as JsonObject, s => Progress(j, s, force: true)); return Cloud.Remotes(); });
+            case "remoteRemove": Cloud.Remove((string)m["name"]); return Cloud.Remotes();
+            case "remoteAbout": return Cloud.About((string)m["name"]);
+            case "remoteList": return Cloud.List((string)m["name"]);
+            case "link": {
+                var e = Store.Entry((string)m["id"]) ?? throw new BedrockError("Not in the index.");
+                var loc = (e["locations"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(l => (string)l["remote"] == (string)m["remote"]) ?? throw new BedrockError("Not on that cloud.");
+                var link = Cloud.Link((string)loc["remote"], (string)loc["path"]);
+                loc["link"] = link.DeepClone(); Store.Upsert(e);
+                return link;
+            }
+            case "linkSafety": return Cloud.LinkSafety((string)m["type"], (string)m["url"]);
+            // ---- games ----
+            case "recent": return Game.Recent();
+            case "analyze": return StartJob("Checking recording", j => Analyze(j, (string)m["path"]));
+            case "learnPlace": { ((JsonObject)Store.Settings["learnedPlaces"])[(string)m["placeId"]] = (string)m["game"]; Store.SaveSettings(); return true; }
+            // ---- index backup ----
+            case "indexBackup": return StartJob("Backing up the index", j => IndexBackup(j, m));
+            case "indexRestore": return StartJob("Restoring the index", j => IndexRestore(j, m));
+            case "indexCloud": {
+                var a = new JsonArray();
+                foreach (var r in Cloud.Remotes()) try { foreach (var f in Cloud.List((string)r["name"])) if (((string)f["path"]).Contains("/_index/")) a.Add(f.DeepClone()); } catch { }
+                return a;
+            }
+            case "qr": return Qr((string)m["text"], false);
+            // ---- tools ----
+            case "install": {
+                var what = (string)m["what"] == "ffmpeg" ? "Gyan.FFmpeg.Essentials" : "Rclone.Rclone";
+                return StartJob("Installing " + what, j => {
+                    var p = Process.Start(new ProcessStartInfo("winget", $"install --id {what} -e --accept-source-agreements --accept-package-agreements --disable-interactivity") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true });
+                    p.StandardOutput.ReadToEnd(); p.WaitForExit();
+                    return new JsonObject { ["rclone"] = Cloud.Exe != null, ["ffprobe"] = Game.FfProbe != null };
+                });
+            }
+            case "bench": { bench = Rating.Bench(); Store.Settings["bench"] = bench.DeepClone(); Store.SaveSettings(); return bench.DeepClone(); }
+        }
+        throw new BedrockError("Unknown command " + cmd);
+    }
+
+    static JsonObject Slim(JsonObject e) {
+        var s = (JsonObject)e.DeepClone();
+        s["sourceKey"] = (string)s["source"]; s.Remove("source"); // local paths, only for "update old files?"
+        if (s["meta"] is JsonObject meta && meta["tsa"] is JsonObject t) t.Remove("token");
+        return s;
+    }
+
+    static string Qr(string text, bool logo) {
+        using var g = new QRCoder.QRCodeGenerator();
+        // high error correction leaves room for the pickaxe in the middle
+        using var d = g.CreateQrCode(text, logo ? QRCoder.QRCodeGenerator.ECCLevel.H : QRCoder.QRCodeGenerator.ECCLevel.M);
+        return new QRCoder.SvgQRCode(d).GetGraphic(6, "#000000", "#ffffff", true, QRCoder.SvgQRCode.SizingMode.ViewBoxAttribute);
+    }
+
+    static string[] words;
+    static JsonNode PassGen(string kind, int n) {
+        if (kind == "words") {
+            if (words == null) {
+                var wf = Path.Combine(AppContext.BaseDirectory, "words.txt");
+                if (!File.Exists(wf)) wf = Path.Combine(AppContext.BaseDirectory, "..", "data", "words.txt");
+                words = File.Exists(wf) ? File.ReadAllLines(wf).Select(x => x.Trim()).Where(x => x.Length > 0).ToArray() : null;
+            }
+            if (words == null || words.Length < 1000) throw new BedrockError("Word list missing.");
+            n = Math.Clamp(n == 0 ? 6 : n, 4, 20);
+            var picked = Enumerable.Range(0, n).Select(_ => words[Pick(words.Length)]).Select(w => char.ToUpperInvariant(w[0]) + w[1..]);
+            return new JsonObject { ["text"] = string.Join(" ", picked), ["bits"] = Math.Round(n * Math.Log2(words.Length)) };
+        }
+        n = Math.Clamp(n == 0 ? 24 : n, 12, 128);
+        const string set = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#$%&*+-=?@^_~";
+        var sb = new StringBuilder(); for (int i = 0; i < n; i++) sb.Append(set[Pick(set.Length)]);
+        return new JsonObject { ["text"] = sb.ToString(), ["bits"] = Math.Round(n * Math.Log2(set.Length)) };
+    }
+    static int Pick(int max) { // unbiased, from the mixed entropy pool
+        uint lim = uint.MaxValue - uint.MaxValue % (uint)max;
+        while (true) { var v = BitConverter.ToUInt32(Entropy.Get(4)); if (v < lim) return (int)(v % (uint)max); }
+    }
+
+    // ---------- encrypt ----------
+    static string Safe(string s) {
+        var bad = Path.GetInvalidFileNameChars();
+        var o = new string((s ?? "").Select(c => bad.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.');
+        return o.Length == 0 ? "untitled" : o.Length > 80 ? o[..80] : o;
+    }
+    static string Unique(string path) {
+        if (!File.Exists(path) && !Directory.Exists(path)) return path;
+        var d = Path.GetDirectoryName(path); var b = Path.GetFileNameWithoutExtension(path); var e = Path.GetExtension(path);
+        for (int i = 2; ; i++) { var p = Path.Combine(d, $"{b} ({i}){e}"); if (!File.Exists(p) && !Directory.Exists(p)) return p; }
+    }
+
+    JsonNode Encrypt(Job j, JsonObject m) {
+        var ct = j.Cts.Token;
+        var recipe = Store.Chain((string)m["chainId"]);
+        var keys = Keys(m);
+        var sources = ((JsonArray)m["sources"]).Select(x => (string)x).ToList();
+        if (sources.Count == 0) throw new BedrockError("Nothing to encrypt.");
+        bool single = sources.Count == 1 && File.Exists(sources[0]);
+        List<Pack.Item> items = single ? null : Pack.Collect(sources);
+        long size = single ? new FileInfo(sources[0]).Length : Pack.Size(items);
+        string name = (string)m["name"] ?? (single ? Path.GetFileName(sources[0]) : sources.Count == 1 ? Path.GetFileName(sources[0].TrimEnd('\\')) : $"{sources.Count} items");
+        var metaIn = m["meta"] as JsonObject ?? new JsonObject();
+        var targets = (m["targets"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().ToList();
+        if (targets.Count == 0) throw new BedrockError("Pick at least one destination.");
+        long estimate = size + size / 8 + 1_000_000;
+        foreach (var t in targets.Where(t => (string)t["kind"] == "local")) {
+            var dir = (string)t["dir"]; Directory.CreateDirectory(dir);
+            if (Store.FreeOn(dir) < estimate) throw new BedrockError($"Not enough space on {Path.GetPathRoot(dir)} for the .rock ({Fmt(estimate)} needed, {Fmt(Store.FreeOn(dir))} free).");
+        }
+
+        // game recordings: hash the original + trusted timestamp before it's locked away
+        var meta = new JsonObject {
+            ["name"] = name, ["kind"] = single ? "file" : "folder", ["size"] = size,
+            ["created"] = DateTime.Now.ToString("s"), ["description"] = metaIn["description"]?.DeepClone(), ["tags"] = metaIn["tags"]?.DeepClone(),
+            ["collection"] = (string)m["collection"] ?? "files",
+        };
+        if (single) meta["modified"] = File.GetLastWriteTime(sources[0]).ToString("s");
+        else meta["files"] = items.Count(i => !i.Dir);
+        foreach (var k in new[] { "game", "markers", "analysis", "plainSha256" }) if (metaIn[k] != null) meta[k] = metaIn[k].DeepClone();
+        if (single && (bool?)metaIn["notarize"] == true) {
+            var sha = (string)meta["plainSha256"];
+            if (sha == null) { Progress(j, "Hashing the original", 0, size, true); sha = Game.Sha256File(sources[0], (d, t) => Progress(j, "Hashing the original", d, t), ct); meta["plainSha256"] = sha; }
+            Progress(j, "Getting a trusted timestamp", 0, 0, true);
+            try { meta["tsa"] = Game.Notarize(sha, (string)Store.Settings["tsaUrl"]); }
+            catch (Exception ex) { meta["tsaError"] = "Timestamp failed: " + ex.Message; }
+        }
+
+        string coll = string.Join("/", ((string)meta["collection"]).Split('/').Select(Safe));
+        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        var fan = new FanOut();
+        var uploads = new List<Cloud.Upload>(); var locals = new List<(FanOut.Target t, string part, string dir)>();
+        try {
+            foreach (var t in targets) {
+                if ((string)t["kind"] == "local") {
+                    var dir = (string)t["dir"];
+                    var part = Path.Combine(dir, $".{Safe(name)}.{stamp}.rock.part");
+                    var tg = new FanOut.Target { Name = dir, S = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20) };
+                    fan.Targets.Add(tg); locals.Add((tg, part, dir));
+                } else {
+                    var remote = (string)t["remote"];
+                    var up = new Cloud.Upload(remote, $"{Cloud.Root}/{coll}/{stamp}_uploading-{j.Id}.rock");
+                    uploads.Add(up); fan.Targets.Add(new FanOut.Target { Name = remote, S = up.In });
+                }
+            }
+            RockResult res;
+            Stream plain = single ? new FileStream(sources[0], FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, FileOptions.SequentialScan) : null;
+            if (single) {
+                using (plain) res = Rock.Encrypt(plain, size, recipe, keys, meta, fan, (s, d, t) => Progress(j, s, d, t, d == 0), ct);
+            } else {
+                var pipe = new BlockingPipe();
+                var writer = Task.Run(() => { try { Pack.Write(items, new PipeWriter(pipe)); } finally { pipe.Done(); } });
+                try { res = Rock.Encrypt(pipe, size, recipe, keys, meta, fan, (s, d, t) => Progress(j, s, d, t, d == 0), ct); }
+                finally { pipe.Aborted = true; }
+                writer.GetAwaiter().GetResult();
+            }
+            var id = res.Sha256; var shortId = id[..16];
+            var locs = new JsonArray();
+            // finish local copies
+            foreach (var (t, part, dir) in locals) {
+                t.S.Dispose();
+                if (t.Error != null) { try { File.Delete(part); } catch { } continue; }
+                var final = Unique(Path.Combine(dir, Safe(Path.GetFileNameWithoutExtension(name)) + ".rock"));
+                File.Move(part, final);
+                locs.Add(new JsonObject { ["kind"] = "local", ["path"] = final });
+            }
+            // finish uploads, then give them their final name (hash is known only now)
+            var errors = new JsonArray();
+            foreach (var t in fan.Targets.Where(t => t.Error != null)) errors.Add($"{t.Name}: {t.Error}");
+            for (int i = 0; i < uploads.Count; i++) {
+                var up = uploads[i]; var tg = fan.Targets.First(t => t.S == up.In);
+                Progress(j, $"Finishing upload to {up.Remote}", res.RockSize, res.RockSize, true);
+                if (tg.Error != null) { up.Abort(); continue; }
+                try {
+                    up.Finish();
+                    var final = $"{Cloud.Root}/{coll}/{stamp}_{shortId}.rock";
+                    Cloud.Move(up.Remote, up.Path, final);
+                    locs.Add(new JsonObject { ["kind"] = "remote", ["remote"] = up.Remote, ["type"] = Cloud.TypeOf(up.Remote), ["path"] = final, ["uploaded"] = DateTime.Now.ToString("s") });
+                } catch (Exception ex) { errors.Add(ex.Message); try { Cloud.Delete(up.Remote, up.Path); } catch { } }
+            }
+            if (locs.Count == 0) throw new BedrockError("Nothing was saved: " + string.Join("; ", errors.Select(x => (string)x)));
+
+            // "update old files?": remove the previous version of the same source from the same clouds
+            string sourceKey = string.Join("|", sources.Select(s => Path.GetFullPath(s).ToLowerInvariant()));
+            var prev = Store.Index.Where(x => (string)x["source"] == sourceKey && (string)x["replacedBy"] == null).ToList();
+            string lineage = (string)prev.FirstOrDefault()?["lineage"] ?? Guid.NewGuid().ToString("n")[..12];
+            var replaced = new JsonArray();
+            if ((bool?)m["replace"] == true) {
+                foreach (var p in prev) {
+                    foreach (var l in (p["locations"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().ToList()) {
+                        if ((string)l["kind"] != "remote") continue;
+                        if (!locs.OfType<JsonObject>().Any(n => (string)n["remote"] == (string)l["remote"])) continue; // only where the new one landed
+                        try { Cloud.Delete((string)l["remote"], (string)l["path"]); replaced.Add($"{l["remote"]}:{l["path"]}"); ((JsonArray)p["locations"]).Remove(l); } catch (Exception ex) { errors.Add("Couldn't remove the old version: " + ex.Message); }
+                    }
+                    p["replacedBy"] = id; Store.Upsert(p);
+                }
+            }
+            var entry = new JsonObject {
+                ["id"] = id, ["name"] = name, ["kind"] = (string)meta["kind"], ["size"] = size, ["rockSize"] = res.RockSize,
+                ["created"] = (string)meta["created"], ["collection"] = (string)meta["collection"],
+                ["chain"] = new JsonObject { ["id"] = recipe.Id, ["name"] = recipe.Name, ["layers"] = new JsonArray(recipe.Layers.Select(x => (JsonNode)x).ToArray()), ["mac"] = recipe.Mac, ["detached"] = recipe.Detached, ["pepper"] = recipe.Pepper != null },
+                ["meta"] = StripToken(meta), ["locations"] = locs, ["source"] = sourceKey, ["lineage"] = lineage,
+                ["tsaToken"] = (string)meta["tsa"]?["token"],
+            };
+            if (prev.Count > 0) entry["previous"] = (string)prev[0]["id"];
+            Store.Upsert(entry);
+            var r = Slim(entry); r["errors"] = errors; r["replaced"] = replaced;
+            return r;
+        } catch {
+            foreach (var u in uploads) { u.Abort(); try { Cloud.Delete(u.Remote, u.Path); } catch { } }
+            foreach (var (t, part, _) in locals) { try { t.S.Dispose(); File.Delete(part); } catch { } }
+            throw;
+        }
+    }
+    static JsonObject StripToken(JsonObject meta) { var c = (JsonObject)meta.DeepClone(); if (c["tsa"] is JsonObject t) t.Remove("token"); return c; }
+
+    sealed class PipeWriter : Stream {
+        readonly BlockingPipe p; public PipeWriter(BlockingPipe p) { this.p = p; }
+        public override void Write(byte[] b, int o, int n) => p.Write(b, o, n);
+        public override void Write(ReadOnlySpan<byte> b) { var a = b.ToArray(); p.Write(a, 0, a.Length); }
+        public override bool CanRead => false; public override bool CanSeek => false; public override bool CanWrite => true;
+        public override long Length => 0; public override long Position { get => 0; set { } }
+        public override void Flush() { }
+        public override int Read(byte[] b, int o, int n) => throw new NotSupportedException();
+        public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
+        public override void SetLength(long v) { }
+    }
+
+    // ---------- decrypt / unlock ----------
+    JsonNode Decrypt(Job j, JsonObject m, bool body) {
+        var ct = j.Cts.Token;
+        var from = (JsonObject)m["from"];
+        Process cat = null; Stream src;
+        string expect = (string)m["expect"];
+        if (from["remote"] != null) {
+            Progress(j, $"Connecting to {from["remote"]}", 0, 0, true);
+            (cat, src) = Cloud.Cat((string)from["remote"], (string)from["path"]);
+        } else src = new FileStream((string)from["path"], FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+        var hr = new HashingReader(new BufferedStream(src, 1 << 20));
+        try {
+            var peek = Rock.Peek(hr);
+            Recipe chain = m["chainId"] != null ? Store.Chain((string)m["chainId"]) : null;
+            if (m["chainPath"] != null) chain = Recipe.FromJson(File.ReadAllText((string)m["chainPath"]));
+            if (chain == null && (peek.Detached || (bool?)peek.Public["needChain"] == true)) {
+                // try every saved chain that could fit (detached ones / ones with a secret)
+                var cands = Store.Chains().Where(c => peek.Detached ? c.Detached : c.Pepper != null).ToList();
+                if (cands.Count == 1) chain = cands[0];
+                else throw new BedrockError(peek.Detached ? "NEEDCHAIN:This file was made with a detached chain - pick which .chain to use." : "NEEDCHAIN:This file needs the .chain that holds its secret - pick it.");
+            }
+            Progress(j, "Stretching the key", 0, 0, true);
+            var u = Rock.Unlock(peek, chain, Keys(m), s => Progress(j, s, 0, 0, true));
+            var meta = (JsonObject)u.Meta.DeepClone();
+            if (!body) return new JsonObject { ["meta"] = meta, ["chain"] = u.Header["chainInfo"]?.DeepClone(), ["size"] = u.Size };
+
+            string dest = (string)m["dest"];
+            bool temp = string.IsNullOrEmpty(dest);
+            if (temp) dest = Path.Combine(Store.TempDir, "out");
+            Directory.CreateDirectory(dest);
+            if (Store.FreeOn(dest) < u.Size + 50_000_000) throw new BedrockError($"Not enough space on {Path.GetPathRoot(dest)}: needs {Fmt(u.Size)}, {Fmt(Store.FreeOn(dest))} free. Pick another drive.");
+            string name = Safe((string)meta["name"] ?? "file");
+            string outPath;
+            if ((string)meta["kind"] == "folder") {
+                // unpack into a hidden staging folder, then move the single top folder into place (no "src\src")
+                var stage = Path.Combine(dest, ".bedrock-unpack-" + j.Id);
+                outPath = stage;
+                Directory.CreateDirectory(outPath);
+                var pipe = new BlockingPipe();
+                var reader = Task.Run(() => { try { return Pack.Read(pipe, outPath); } catch { pipe.Aborted = true; throw; } });
+                try { Rock.Decrypt(hr, u, new PipeWriter(pipe), (d, t) => Progress(j, "Decrypting", d, t), ct); }
+                catch { pipe.Aborted = true; pipe.Done(); try { reader.Wait(2000); } catch { } try { Directory.Delete(outPath, true); } catch { } throw; }
+                pipe.Done();
+                reader.GetAwaiter().GetResult();
+                var top = new DirectoryInfo(stage).GetFileSystemInfos();
+                if (top.Length == 1) {
+                    var final = Unique(Path.Combine(dest, top[0].Name));
+                    if (top[0] is DirectoryInfo td) td.MoveTo(final); else ((FileInfo)top[0]).MoveTo(final);
+                    Directory.Delete(stage, true); outPath = final;
+                } else {
+                    var final = Unique(Path.Combine(dest, Path.GetFileNameWithoutExtension(name)));
+                    Directory.Move(stage, final); outPath = final;
+                }
+            } else {
+                outPath = Unique(Path.Combine(dest, name));
+                var part = outPath + ".part";
+                try {
+                    using (var o = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20))
+                        Rock.Decrypt(hr, u, o, (d, t) => Progress(j, "Decrypting", d, t), ct);
+                    File.Move(part, outPath);
+                } catch { try { File.Delete(part); } catch { } throw; }
+            }
+            var hash = hr.Hex();
+            return new JsonObject {
+                ["out"] = outPath, ["temp"] = temp, ["meta"] = meta, ["id"] = hash,
+                ["verified"] = expect == null ? null : hash == expect, ["known"] = Store.Entry(hash) != null,
+            };
+        } finally {
+            try { if (cat != null && !cat.HasExited) cat.Kill(true); } catch { }
+            src.Dispose();
+        }
+    }
+
+    JsonNode DeleteEntry(Job j, string id) {
+        var e = Store.Entry(id) ?? throw new BedrockError("Not in the index.");
+        var errs = new JsonArray();
+        foreach (var l in (e["locations"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().ToList()) {
+            try {
+                if ((string)l["kind"] == "remote") { Progress(j, "Deleting from " + l["remote"], 0, 0, true); Cloud.Delete((string)l["remote"], (string)l["path"]); }
+                else if (File.Exists((string)l["path"])) File.Delete((string)l["path"]);
+            } catch (Exception ex) { errs.Add(ex.Message); }
+        }
+        if (errs.Count == 0) { Store.Index.RemoveAll(x => (string)x["id"] == id); Store.SaveIndex(); }
+        return new JsonObject { ["errors"] = errs };
+    }
+
+    static JsonNode Lookup(string q, bool clouds) {
+        q = q.Trim().ToLowerInvariant();
+        var hex = new string(q.Where(Uri.IsHexDigit).ToArray());
+        var local = new JsonArray();
+        foreach (var e in Store.Index) {
+            var id = (string)e["id"];
+            bool hit = (hex.Length >= 6 && (id.StartsWith(hex) || ((string)e["meta"]?["plainSha256"] ?? "").StartsWith(hex)))
+                || ((string)e["name"] ?? "").ToLowerInvariant().Contains(q)
+                || ((string)e["meta"]?["game"]?["title"] ?? "").ToLowerInvariant().Contains(q)
+                || ((string)e["meta"]?["description"] ?? "").ToLowerInvariant().Contains(q);
+            if (hit) local.Add(Slim(e));
+        }
+        var cloud = new JsonArray();
+        if (clouds && hex.Length >= 6) {
+            foreach (var r in Cloud.Remotes()) {
+                try { foreach (var f in Cloud.List((string)r["name"])) if (((string)f["path"]).ToLowerInvariant().Contains(hex[..Math.Min(16, hex.Length)])) cloud.Add(f.DeepClone()); } catch { }
+            }
+        }
+        return new JsonObject { ["local"] = local, ["cloud"] = cloud };
+    }
+
+    JsonNode Analyze(Job j, string path) {
+        var ct = j.Cts.Token;
+        var detect = Game.Detect(path);
+        var a = Game.Analyze(path, s => Progress(j, s, 0, 0, true), ct);
+        if (a["robloxVersion"] != null && !((JsonArray)detect["found"]).Any(f => (string)f["platform"] == "Roblox"))
+            ((JsonArray)detect["found"]).Add(new JsonObject { ["game"] = "Roblox", ["platform"] = "Roblox", ["version"] = (string)a["robloxVersion"], ["source"] = "Roblox's recorder wrote its version into the video" });
+        var len = new FileInfo(path).Length;
+        var sha = Game.Sha256File(path, (d, t) => Progress(j, "Hashing the original", d, t), ct);
+        return new JsonObject { ["analysis"] = a, ["detect"] = detect, ["sha256"] = sha, ["path"] = path, ["size"] = len };
+    }
+
+    JsonNode IndexBackup(Job j, JsonObject m) {
+        var recipe = Store.Chain((string)m["chainId"]);
+        var data = Encoding.UTF8.GetBytes(new JsonArray(Store.Index.Select(e => (JsonNode)e.DeepClone()).ToArray()).ToJsonString());
+        var meta = new JsonObject { ["name"] = "bedrock-index.json", ["kind"] = "file", ["size"] = data.Length, ["created"] = DateTime.Now.ToString("s"), ["entries"] = Store.Index.Count, ["indexBackup"] = true };
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        var fan = new FanOut(); var ups = new List<Cloud.Upload>();
+        foreach (var r in (JsonArray)m["remotes"]) { var up = new Cloud.Upload((string)r, $"{Cloud.Root}/_index/index-{stamp}.rock"); ups.Add(up); fan.Targets.Add(new FanOut.Target { Name = (string)r, S = up.In }); }
+        string localPath = null; FileStream lf = null;
+        if (m["dir"] != null) { localPath = Unique(Path.Combine((string)m["dir"], $"bedrock-index-{stamp}.rock")); lf = new FileStream(localPath, FileMode.CreateNew); fan.Targets.Add(new FanOut.Target { Name = localPath, S = lf }); }
+        if (fan.Targets.Count == 0) throw new BedrockError("Pick a cloud or a folder for the backup.");
+        var res = Rock.Encrypt(new MemoryStream(data), data.Length, recipe, Keys(m), meta, fan, (s, d, t) => Progress(j, s, d, t, true), j.Cts.Token);
+        lf?.Dispose();
+        var done = new JsonArray();
+        foreach (var up in ups) { try { up.Finish(); done.Add(up.Remote); } catch (Exception ex) { done.Add(up.Remote + " failed: " + ex.Message); } }
+        Store.Settings["lastIndexBackup"] = DateTime.Now.ToString("s"); Store.SaveSettings();
+        return new JsonObject { ["id"] = res.Sha256, ["clouds"] = done, ["local"] = localPath, ["entries"] = Store.Index.Count };
+    }
+
+    JsonNode IndexRestore(Job j, JsonObject m) {
+        var from = (JsonObject)m["from"];
+        Process cat = null; Stream src;
+        if (from["remote"] != null) (cat, src) = Cloud.Cat((string)from["remote"], (string)from["path"]);
+        else src = File.OpenRead((string)from["path"]);
+        try {
+            var bs = new BufferedStream(src);
+            var p = Rock.Peek(bs);
+            Recipe chain = m["chainId"] != null ? Store.Chain((string)m["chainId"]) : null;
+            var u = Rock.Unlock(p, chain, Keys(m), s => Progress(j, s, 0, 0, true));
+            if ((bool?)u.Meta["indexBackup"] != true) throw new BedrockError("That .rock isn't an index backup.");
+            var ms = new MemoryStream(); Rock.Decrypt(bs, u, ms);
+            var list = ((JsonArray)JsonNode.Parse(Encoding.UTF8.GetString(ms.ToArray()))).OfType<JsonObject>().ToList();
+            int added = 0;
+            foreach (var e in list) if (Store.Entry((string)e["id"]) == null) { Store.Index.Add((JsonObject)e.DeepClone()); added++; }
+            Store.Index = Store.Index.OrderByDescending(x => (string)x["created"]).ToList();
+            Store.SaveIndex();
+            return new JsonObject { ["added"] = added, ["total"] = Store.Index.Count };
+        } finally { try { if (cat != null && !cat.HasExited) cat.Kill(true); } catch { } src.Dispose(); }
+    }
+
+    static string Fmt(long b) => b >= 1L << 30 ? $"{b / (double)(1L << 30):0.0} GB" : b >= 1 << 20 ? $"{b / (double)(1 << 20):0} MB" : $"{b / 1024.0:0} KB";
+}
+
+static class N {
+    [StructLayout(LayoutKind.Sequential)] public struct MARGINS { public int l, r, t, b; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
+    [StructLayout(LayoutKind.Sequential)] public struct NCCALCSIZE_PARAMS { public RECT r0, r1, r2; public IntPtr pos; }
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
+    [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS m);
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+}

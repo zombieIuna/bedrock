@@ -1,0 +1,12 @@
+bin/
+obj/
+out/
+tests/bin/
+tests/obj/
+.vs/
+*.user
+ios/Bedrock.xcodeproj/
+ios/build/
+ios/sim/
+ios/Payload/
+*.ipa
