@@ -179,7 +179,7 @@ function pingBlock(p) {
     const ok = ser.filter(v => v >= 0), hi = Math.max(60, ...ok) * 1.1, W = 600, H = 90, x = i => (i / (ser.length - 1) * W).toFixed(1), y = v => (H - v / hi * H).toFixed(1);
     let d = '', pen = false;
     ser.forEach((v, i) => { if (v < 0) { pen = false; return; } d += (pen ? 'L' : 'M') + x(i) + ' ' + y(v) + ' '; pen = true; });
-    const lost = ser.map((v, i) => v < 0 ? `<rect x="${x(i) - 2}" y="0" width="4" height="${H}" class="lost"/>` : '').join('');
+    const lost = ser.map((v, i) => v === -1 ? `<rect x="${x(i) - 2}" y="0" width="4" height="${H}" class="lost"/>` : v === -2 ? `<rect x="${x(i) - 2}" y="0" width="4" height="${H}" class="gap"/>` : '').join('');
     const avgY = p.avg != null ? `<line x1="0" x2="${W}" y1="${y(p.avg)}" y2="${y(p.avg)}" class="avg"/>` : '';
     const dots = (p.spikes || []).filter(k => !k.lost).map(k => { const i = Math.min(ser.length - 1, Math.round(k.t / (p.seriesEvery || 2))); return `<circle cx="${x(i)}" cy="${y(Math.min(k.ms, hi))}" r="3.5" class="spike"/>`; }).join('');
     graph = `<svg class="ping-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${lost}${avgY}<path d="${d}"/>${dots}</svg>`;
@@ -190,6 +190,16 @@ function pingBlock(p) {
     <div class="ping-stats">${stat('Average', p.avg)}${stat('Typical worst (95%)', p.p95)}${stat('Best', p.min)}${stat('Worst', p.max)}${stat('Lost', p.loss, '%', p.loss > 2 ? 'bad' : p.loss > 0 ? 'warn' : 'good')}${stat('Spikes', sp.length, '', sp.length > 5 ? 'warn' : 'good')}</div>
     ${graph}
     ${sp.length ? `<div class="ping-spikes">${sp.map(k => `<span class="chip ${k.lost ? 'bad' : 'warn'}">${dur(k.t)} · ${k.lost ? 'lost' : k.ms + ' ms'}${k.len > 2 ? ` · ${k.len} s` : ''}</span>`).join('')}</div>` : '<p class="small" style="color:var(--good)">No spikes.</p>'}`;
+}
+
+// leaving and rejoining Roblox servers during the recording
+function serversBlock(v) {
+  if (!v?.events?.length) return '';
+  const ev = v.events; let seenLeave = false;
+  return `<h2>Servers</h2>
+    <p class="small muted">${v.joins} join${v.joins === 1 ? '' : 's'} · ${v.leaves} leave${v.leaves === 1 ? '' : 's'}, from Roblox's own log. Gray in the graph above is time between servers.</p>
+    <div class="srv-line">${ev.map(e => { const rej = e.event === 'join' && seenLeave; if (e.event === 'leave') seenLeave = true;
+      return `<div class="srv ${e.event}${e.otherGame ? ' other' : ''}"><span class="mono">${dur(e.t)}</span><b>${e.event === 'leave' ? 'Left the server' : rej ? 'Rejoined' : 'Joined'}</b>${e.otherGame ? `<span class="chip warn">another game · place ${esc(e.placeId)}</span>` : e.event === 'join' && rej ? '<span class="faint small">same game, new server</span>' : ''}</div>`; }).join('')}</div>`;
 }
 
 VIEWS.session = {
@@ -220,6 +230,7 @@ VIEWS.session = {
       <div class="field"><label>Description</label><textarea class="in" data-m="desc" placeholder="What happened, rules, anything a viewer should know">${esc(f.desc)}</textarea></div>
       <div class="btns"><button class="btn" data-act="sesSave">${ic('check')}Save</button><button class="btn ghost" data-act="reveal" data-arg="${esc(s.file)}">${ic('folderopen')}Show in folder</button><button class="btn ghost" data-act="sesLock">${ic('lock')}Lock into a rock…</button><button class="btn ghost" data-act="copy" data-copy="${esc(JSON.stringify({ bedrock: 'session/1', game: g.name, placeId: g.placeId, mode: s.mode, started: s.started, ended: s.ended, videoSha256: s.sha256, infoSha256: s.metaSha256, appsSha256: it?.snapshotSha256, player: s.username || (s.usernameSha256 ? 'sha256:' + s.usernameSha256 : undefined) }, null, 2))}" data-what="Proof copied">${ic('copy')}Copy proof</button><button class="btn danger" data-act="sesDel">${ic('trash')}Delete</button></div>`}
       ${pingBlock(s.ping)}
+      ${serversBlock(s.servers)}
       ${it ? `<h2>Verified session</h2>
         <p class="small muted">These lists are exactly what the panel showed on screen at the start of the video. Apps hash ${hashEl(it.snapshotSha256)}</p>
         <div class="grid2">

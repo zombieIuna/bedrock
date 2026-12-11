@@ -570,3 +570,10 @@ details.adv summary { cursor: pointer; font-weight: 600; font-size: 13px; }
 .ping-graph .spike { fill: var(--warn); }
 .ping-graph .lost { fill: var(--bad); opacity: .35; }
 .ping-spikes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.ping-graph .gap { fill: var(--text-3); opacity: .22; }
+.srv-line { display: flex; flex-direction: column; gap: 2px; border-left: 2px solid var(--page-3); margin-left: 6px; padding-left: 14px; }
+.srv { display: flex; gap: 10px; align-items: center; position: relative; padding: 4px 0; font-size: 13px; }
+.srv::before { content: ""; position: absolute; left: -20px; width: 10px; height: 10px; border-radius: 50%; background: var(--good); }
+.srv.leave::before { background: var(--text-3); }
+.srv.other::before { background: var(--warn); }
+.srv .mono { width: 56px; color: var(--text-page-2); font-size: 12px; }

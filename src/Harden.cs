@@ -98,8 +98,9 @@ public static class Harden {
     }
 
     public static void CaptureShield(IntPtr hwnd, bool on) {
-        // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+); falls back to WDA_MONITOR (black) on older builds
-        bool ok = SetWindowDisplayAffinity(hwnd, on ? 0x11u : 0u) || (on && SetWindowDisplayAffinity(hwnd, 1));
+        // WDA_MONITOR: screenshots, screen recorders and streams (Bedrock's own recorder too) get a black box where
+        // Bedrock is, so it's obvious something private was there rather than silently missing
+        bool ok = SetWindowDisplayAffinity(hwnd, on ? 1u : 0u);
         Status["captureShield"] = on && ok;
     }
 

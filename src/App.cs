@@ -167,8 +167,8 @@ sealed partial class MainForm : Form {
         Peers.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
         Recorder.Event = e => {
             Post(new JsonObject { ["type"] = "rec", ["event"] = e });
-            if ((string)e["type"] == "recSaved") { var ses = (JsonObject)e["session"]; Toast.Show(this, (string)ses["mode"] == "clip" ? "Clip saved" : "Recording saved", $"{ses["game"]?["name"] ?? "Desktop"} · {ses["duration"]} s"); }
-            if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"]);
+            if ((string)e["type"] == "recSaved") { var ses = (JsonObject)e["session"]; var secs = (int)((double?)ses["duration"] ?? 0); Toast.Show(this, (string)ses["mode"] == "clip" ? "Clip saved" : (string)ses["mode"] == "prerecord" ? "Verified session saved" : "Recording saved", $"{ses["game"]?["name"] ?? "Desktop"} · {secs / 60}:{secs % 60:00}", Toast.Kind.Saved); }
+            if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"], Toast.Kind.Warn);
             BeginInvoke(UpdateTray);
         };
         MapMedia();
@@ -176,7 +176,7 @@ sealed partial class MainForm : Form {
         Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock && Vault.Unlocked && ((bool?)Store.Settings["lockWithWindows"] ?? true) && Vault.HasPassword) Vault.Lock(); };
         FormClosing += (_, e) => {
             // keep recording / the replay buffer going in the tray when the window is closed
-            if (!quitting && e.CloseReason == CloseReason.UserClosing && Recorder.Running) { e.Cancel = true; Hide(); UpdateTray(); Toast.Show(this, "Bedrock keeps recording in the tray", "Right-click the tray icon to stop or quit."); return; }
+            if (!quitting && e.CloseReason == CloseReason.UserClosing && Recorder.Running) { e.Cancel = true; Hide(); UpdateTray(); Toast.Show(this, "Still recording in the tray", "Right-click the tray icon to stop or quit"); return; }
             try { if (Recorder.Recording) Recorder.Stop(); } catch { }
             Recorder.StopEngine();
             if (tray != null) tray.Visible = false;
@@ -197,7 +197,12 @@ sealed partial class MainForm : Form {
 
     // ---------- recording glue ----------
     bool quitting; NotifyIcon tray; VerifiedPanel panel;
+    RecPill pill;
     void UpdateTray() {
+        // the private REC timer for normal recordings (verified ones have their own on-screen panel)
+        bool want = Recorder.Recording && Recorder.Mode != "prerecord" && Recorder.Since != null;
+        if (want && pill == null) { pill = new RecPill(Recorder.Since.Value, "REC"); pill.Show(); }
+        else if (!want && pill != null) { pill.Close(); pill = null; }
         if (!Recorder.Running) { if (tray != null) tray.Visible = false; return; }
         if (tray == null) {
             tray = new NotifyIcon { Icon = Icon, Text = "Bedrock" };
@@ -225,12 +230,12 @@ sealed partial class MainForm : Form {
     }
     void HotKey(int id) {
         try {
-            if (!Vault.Unlocked) { Toast.Show(this, "Bedrock is locked", "Unlock it to record."); return; }
+            if (!Vault.Unlocked) { Toast.Show(this, "Bedrock is locked", "Unlock it to record", Toast.Kind.Warn); return; }
             var c = Recorder.Cfg;
-            if (id == 1) { if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record."); return; } Toast.Show(this, "Saving clip…", $"last {c["bufferMin"]} min"); Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()); }
-            else if (id == 2) { if (Recorder.Recording) StopRec(); else { StartRec("fast", Recorder.GuessGame(), AutoMeta()); Toast.Show(this, "Recording", "Fast record · Alt+F9 again to stop"); } }
+            if (id == 1) { if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record", Toast.Kind.Warn); return; } Toast.Show(this, "Saving clip…", $"Last {c["bufferMin"]} minutes", Toast.Kind.Rec); Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()); }
+            else if (id == 2) { if (Recorder.Recording) StopRec(); else { StartRec("fast", Recorder.GuessGame(), AutoMeta()); Toast.Show(this, "Recording started", $"{c["hkRecord"]} again to stop", Toast.Kind.Rec); } }
             else if (id == 3) { if (Recorder.Recording) StopRec(); else { var g = (Store.Settings["rec"]["lastGame"] as JsonObject) ?? Recorder.GuessGame(); StartRec("prerecord", g, AutoMeta()); } }
-        } catch (Exception e) { Toast.Show(this, "Recording", e.Message); }
+        } catch (Exception e) { Toast.Show(this, "Couldn't record", e.Message, Toast.Kind.Warn); }
     }
     JsonObject AutoMeta() {
         var c = Recorder.Cfg; var m = new JsonObject { ["usernameMode"] = (string)c["usernameMode"] };

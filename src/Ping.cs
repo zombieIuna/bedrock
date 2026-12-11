@@ -9,7 +9,8 @@ using System.Text.Json.Nodes;
 namespace Bedrock;
 
 public static class PingMeter {
-    sealed record Sample(DateTime At, double? Ms, bool Game);
+    // Kind: 'g' = game server probe, 'x' = in Roblox but between servers (a gap, not loss), 'n' = internet probe
+    sealed record Sample(DateTime At, double? Ms, char Kind);
     static readonly List<Sample> samples = new();
     static Thread thread; static volatile bool run; static volatile int gen;
 
@@ -24,26 +25,33 @@ public static class PingMeter {
 
     static void Loop(int g) {
         using var icmp = new Ping();
-        string server = null; DateTime serverAt = default;
+        bool wasRunning = false;
         while (run && g == gen) {
             var t0 = DateTime.Now;
+            char kind = 'n';
             try {
-                if ((t0 - serverAt).TotalSeconds > 15) { server = Roblox.IsRunning() ? Roblox.Server() : null; serverAt = t0; }
+                bool running = Roblox.IsRunning();
+                if (wasRunning && !running) Roblox.Closed();
+                wasRunning = running;
+                var server = running ? Roblox.Server() : null; // follows leaves and rejoins (new server each time)
                 double? ms = null;
                 if (server != null) {
+                    kind = 'g';
                     using var c = new TcpClient { NoDelay = true };
                     var sw = Stopwatch.StartNew();
                     // ~1 s or more = the first packet was lost and resent: count it as lost, not as a 1-second ping
                     if (c.ConnectAsync(server, 443).Wait(900)) ms = sw.Elapsed.TotalMilliseconds;
+                } else if (running) {
+                    kind = 'x';
                 } else {
                     var r = icmp.Send("1.1.1.1", 900);
                     if (r.Status == IPStatus.Success) ms = r.RoundtripTime;
                 }
                 lock (samples) {
-                    samples.Add(new Sample(t0, ms, server != null));
-                    samples.RemoveAll(s => (t0 - s.At).TotalHours > 6);
+                    samples.Add(new Sample(t0, ms, kind));
+                    samples.RemoveAll(x => (t0 - x.At).TotalHours > 6);
                 }
-            } catch { lock (samples) samples.Add(new Sample(t0, null, server != null)); }
+            } catch { lock (samples) samples.Add(new Sample(t0, null, kind)); }
             var wait = 2000 - (int)(DateTime.Now - t0).TotalMilliseconds;
             if (wait > 0) Thread.Sleep(wait);
         }
@@ -51,11 +59,14 @@ public static class PingMeter {
 
     /// stats for one recording's time span; null if there's nothing to say
     public static JsonObject For(DateTime from, DateTime to) {
-        List<Sample> s; lock (samples) s = samples.Where(x => x.At >= from.AddSeconds(-1) && x.At <= to.AddSeconds(1)).ToList();
+        List<Sample> all; lock (samples) all = samples.Where(x => x.At >= from.AddSeconds(-1) && x.At <= to.AddSeconds(1)).ToList();
+        // in Roblox only the game-server probes count; time out of a server (or before the game) is a gap, not loss
+        char use = all.Any(x => x.Kind == 'g') ? 'g' : 'n';
+        var s = all.Where(x => x.Kind == use).ToList();
         if (s.Count < 3) return null;
         var ok = s.Where(x => x.Ms != null).Select(x => x.Ms.Value).ToList();
         var o = new JsonObject {
-            ["target"] = s.Count(x => x.Game) * 2 >= s.Count ? "Roblox game server" : "Internet (1.1.1.1)",
+            ["target"] = use == 'g' ? "Roblox game server" : "Internet (1.1.1.1)",
             ["samples"] = s.Count, ["every"] = 2,
             ["loss"] = Math.Round(100.0 * (s.Count - ok.Count) / s.Count, 1),
         };
@@ -80,11 +91,13 @@ public static class PingMeter {
         }
         o["spikes"] = spikes;
         // a small series for the graph (≤ 240 points, each the average of its slice; -1 = all lost)
-        int per = Math.Max(1, (int)Math.Ceiling(s.Count / 240.0));
+        int per = Math.Max(1, (int)Math.Ceiling(all.Count / 240.0));
         var series = new JsonArray();
-        for (int i = 0; i < s.Count; i += per) {
-            var b = s.Skip(i).Take(per).Where(x => x.Ms != null).Select(x => x.Ms.Value).ToList();
-            series.Add(b.Count == 0 ? -1 : Math.Round(b.Average()));
+        for (int i = 0; i < all.Count; i += per) {
+            var slice = all.Skip(i).Take(per).ToList();
+            var mine = slice.Where(x => x.Kind == use).ToList();
+            var b = mine.Where(x => x.Ms != null).Select(x => x.Ms.Value).ToList();
+            series.Add(mine.Count == 0 ? -2 : b.Count == 0 ? -1 : Math.Round(b.Average())); // -2 = not in a server, -1 = lost
         }
         o["series"] = series; o["seriesEvery"] = per * 2;
         return o;

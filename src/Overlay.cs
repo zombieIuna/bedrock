@@ -2,6 +2,8 @@
 // (kept OUT of recordings), the tray icon, and global hotkeys.
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -48,49 +50,174 @@ public static class Procs {
     }
 }
 
-/// The panel shown during a verified pre-record. It is part of the video on purpose: the live clock makes any
-/// cut visible as a jump, and the app list shows what was (and wasn't) running before the game started.
-sealed class VerifiedPanel : Form {
+/// Base for Bedrock's on-screen pieces: a per-pixel-alpha layered window (smooth corners, soft shadow, glass),
+/// click-through, never takes focus, drawn at the screen's DPI.
+abstract class GlassWindow : Form {
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref PT pptDst, ref SZ psize, IntPtr hdcSrc, ref PT pprSrc, int crKey, ref BLEND pblend, int dwFlags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("user32.dll")] protected static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
+    [StructLayout(LayoutKind.Sequential)] struct PT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct SZ { public int W, H; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+
+    protected readonly float S;              // DPI scale
+    protected float M => 18 * S;             // room around the card for its shadow
+    protected byte Opacity255 = 255;
+    protected Point Pos;                      // top-left of the whole window (shadow included)
+    protected readonly System.Windows.Forms.Timer Tick = new();
+
+    // one palette for everything: dark glass, Bedrock purple
+    protected static readonly Color Glass = Color.FromArgb(206, 30, 31, 34), Edge = Color.FromArgb(34, 255, 255, 255),
+        Ink = Color.FromArgb(242, 242, 244), Dim = Color.FromArgb(168, 168, 174), Faint = Color.FromArgb(120, 120, 128),
+        Accent = Color.FromArgb(196, 186, 230), AccentDeep = Color.FromArgb(124, 77, 255), Rec = Color.FromArgb(255, 72, 92),
+        Ok = Color.FromArgb(52, 211, 153), Warn = Color.FromArgb(251, 191, 36);
+    protected static Image Logo = LoadLogo();
+    static Image LoadLogo() { try { return Image.FromFile(Path.Combine(AppContext.BaseDirectory, "pickaxe-64.png")); } catch { return null; } }
+
+    protected GlassWindow() {
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; TopMost = true;
+        S = Math.Max(1f, DeviceDpi / 96f);
+        Tick.Tick += (_, _) => { Step(); Render(); };
+    }
+    protected override bool ShowWithoutActivation => true;
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8000000 | 0x8; return cp; } }
+    protected override void OnShown(EventArgs e) { base.OnShown(e); Render(); }
+    protected override void OnFormClosed(FormClosedEventArgs e) { Tick.Dispose(); bmp?.Dispose(); base.OnFormClosed(e); }
+    protected virtual void Step() { }
+    protected abstract Size Measure();
+    protected abstract void Draw(Graphics g, RectangleF card);
+
+    Bitmap bmp;
+    public void Render() {
+        if (IsDisposed || !IsHandleCreated) return;
+        var sz = Measure();
+        if (bmp == null || bmp.Width != sz.Width || bmp.Height != sz.Height) { bmp?.Dispose(); bmp = new Bitmap(sz.Width, sz.Height, PixelFormat.Format32bppArgb); }
+        using (var g = Graphics.FromImage(bmp)) {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            var card = new RectangleF(MathF.Round(M), MathF.Round(M * 0.7f), MathF.Round(sz.Width - 2 * M), MathF.Round(sz.Height - M * 1.7f)); // whole pixels = sharp edges
+            Shadow(g, card, Radius(card));
+            Draw(g, card);
+        }
+        var screen = GetDC(IntPtr.Zero); var mem = CreateCompatibleDC(screen);
+        var hb = bmp.GetHbitmap(Color.FromArgb(0)); var old = SelectObject(mem, hb);
+        var pos = new PT { X = Pos.X, Y = Pos.Y }; var size = new SZ { W = sz.Width, H = sz.Height }; var src = new PT();
+        var bl = new BLEND { Op = 0, Flags = 0, Alpha = Opacity255, Format = 1 };
+        UpdateLayeredWindow(Handle, screen, ref pos, ref size, mem, ref src, 0, ref bl, 2);
+        SelectObject(mem, old); DeleteObject(hb); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen);
+    }
+    protected virtual float Radius(RectangleF card) => 5 * S;
+    /// keep a window out of screenshots and recordings (test builds can turn this off to check the design)
+    protected static void Hide(IntPtr h) {
+#if DEBUG
+        if (Environment.GetEnvironmentVariable("BEDROCK_SHOW_PRIVATE") == "1") return;
+#endif
+        SetWindowDisplayAffinity(h, 0x11);
+    }
+
+    // ---- drawing helpers ----
+    protected static GraphicsPath Round(RectangleF r, float rad) {
+        var p = new GraphicsPath(); float d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90); p.CloseFigure();
+        return p;
+    }
+    void Shadow(Graphics g, RectangleF r, float rad) {
+        for (int i = 10; i >= 1; i--) {
+            var grow = i * 1.6f * S;
+            using var p = Round(new RectangleF(r.X - grow, r.Y - grow + 4 * S, r.Width + grow * 2, r.Height + grow * 2), rad + grow);
+            using var b = new SolidBrush(Color.FromArgb(7 - (int)(i * 0.5), 0, 0, 0)); g.FillPath(b, p);
+        }
+    }
+    protected void Card(Graphics g, RectangleF r, float rad) {
+        using var p = Round(r, rad);
+        using (var b = new SolidBrush(Glass)) g.FillPath(b, p);
+        using (var hi = new Pen(Color.FromArgb(22, 255, 255, 255), 1f)) g.DrawLine(hi, r.X + rad, r.Y + 1.5f, r.Right - rad, r.Y + 1.5f);
+        using var edge = Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), rad); // 1px line on the pixel grid
+        using var pen = new Pen(Edge, 1f); g.DrawPath(pen, edge);
+    }
+    // Segoe UI is hinted for the pixel grid, so small text stays sharp on 1080p screens
+    protected Font F(float px, FontStyle st = FontStyle.Regular) => st.HasFlag(FontStyle.Bold)
+        ? new("Segoe UI Semibold", (float)Math.Round(px * S), st & ~FontStyle.Bold, GraphicsUnit.Pixel)
+        : new("Segoe UI", (float)Math.Round(px * S), st, GraphicsUnit.Pixel);
+    protected Font Mono(float px, FontStyle st = FontStyle.Bold) => new(st.HasFlag(FontStyle.Bold) ? "Cascadia Mono SemiBold" : "Cascadia Mono", (float)Math.Round(px * S), FontStyle.Regular, GraphicsUnit.Pixel);
+    protected static readonly StringFormat Ell = new(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center };
+    protected static readonly StringFormat EllR = new(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter, Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+    protected static readonly StringFormat Mid = new(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center };
+    protected void Text(Graphics g, string s, Font f, Color c, RectangleF r, StringFormat sf = null) { using var b = new SolidBrush(c); g.DrawString(s, f, b, new RectangleF(MathF.Round(r.X), MathF.Round(r.Y), MathF.Round(r.Width), MathF.Round(r.Height)), sf ?? Ell); }
+    protected float W(Graphics g, string s, Font f) => g.MeasureString(s, f, PointF.Empty, StringFormat.GenericTypographic).Width;
+    protected void Dot(Graphics g, Color c, float cx, float cy, float rad) { using var b = new SolidBrush(c); g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2); }
+    protected void Pill(Graphics g, RectangleF r, Color fill) { using var p = Round(r, 3 * S); using var b = new SolidBrush(fill); g.FillPath(b, p); }
+    protected void LogoTile(Graphics g, RectangleF r) {
+        using (var p = Round(r, 4 * S)) using (var b = new LinearGradientBrush(r, AccentDeep, Color.FromArgb(88, 50, 200), 45f)) g.FillPath(b, p);
+        if (Logo != null) { var pad = r.Width * 0.2f; g.DrawImage(Logo, r.X + pad, r.Y + pad, r.Width - pad * 2, r.Height - pad * 2); }
+    }
+    protected void RecBadge(Graphics g, float x, float cy, string time, bool blink) {
+        using var f = Mono(12f);
+        var w = W(g, time, f) + 34 * S; var r = new RectangleF(x - w, cy - 12 * S, w, 24 * S);
+        Pill(g, r, Color.FromArgb(46, Rec));
+        Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), r.X + 13 * S, cy, 4.5f * S);
+        Text(g, time, f, Color.FromArgb(255, 205, 210), new RectangleF(r.X + 24 * S, r.Y, w, r.Height), Mid);
+    }
+    protected static string Elapsed(TimeSpan t) => $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}";
+}
+
+/// The panel shown during a verified pre-record. It is in the video on purpose: the live clock makes any cut show as
+/// a jump, and the app list shows what was (and wasn't) running before the game started. Once the game has been in
+/// front for 20 s it shrinks to a slim badge that keeps the clock on screen.
+sealed class VerifiedPanel : GlassWindow {
     readonly JsonObject session; readonly string gameExe;
     readonly DateTime start = DateTime.Now;
     Dictionary<int, Procs.Info> known;
     readonly List<(Procs.Info info, bool started, TimeSpan at)> events = new();
     readonly List<Procs.Info> snapshot;
     public readonly string SnapshotSha;
-    bool compact; DateTime? gameSince;
-    readonly System.Windows.Forms.Timer tick = new() { Interval = 100 };
+    bool compact; DateTime? gameSince; float morph = 0; // 0 = full panel, 1 = badge
     readonly System.Threading.Timer poll;
-    readonly Font fHead, fBig, fText, fSmall, fMono;
-    readonly Image logo;
+    readonly Image gameIcon;
+    readonly Font fTitle, fSub, fCaps, fName, fBody, fSmall, fClock, fMonoS, fBadge;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
 
     public VerifiedPanel(JsonObject session, string gameExe) {
         this.session = session; this.gameExe = gameExe;
-        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(18, 18, 20); DoubleBuffered = true; Opacity = 0.95;
-        fHead = new Font("Inter", 9f, FontStyle.Bold); fBig = new Font("Inter", 15f, FontStyle.Bold); fText = new Font("Inter", 9.5f); fSmall = new Font("Inter", 8.25f); fMono = new Font("Consolas", 10f, FontStyle.Bold);
-        try { logo = Image.FromFile(Path.Combine(AppContext.BaseDirectory, "pickaxe-64.png")); } catch { }
+        fTitle = F(15, FontStyle.Bold); fSub = F(12); fCaps = F(11, FontStyle.Bold); fName = F(16, FontStyle.Bold); fBody = F(13);
+        fSmall = F(12); fClock = Mono(26); fMonoS = Mono(11, FontStyle.Regular); fBadge = Mono(13);
+        try { var ic = (string)session["game"]?["icon"]; if (ic != null && File.Exists(ic)) gameIcon = Image.FromFile(ic); } catch { }
         known = Procs.Now();
-        snapshot = known.Values.DistinctBy(x => x.Name.ToLowerInvariant()).OrderBy(x => x.Microsoft).ThenBy(x => x.Name).ToList();
+        snapshot = known.Values.DistinctBy(x => x.Name.ToLowerInvariant()).OrderBy(x => x.Microsoft).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
         SnapshotSha = Recorder.Sha(string.Join("\n", snapshot.Select(x => $"{x.Name}|{x.Publisher}|{x.Signed}")));
-        var wa = Screen.PrimaryScreen.WorkingArea;
-        Bounds = new Rectangle(wa.Right - 440, wa.Top + 20, 420, wa.Height - 40);
-        Region = Round(Size, 14);
-        tick.Tick += (_, _) => { CheckCompact(); Invalidate(); };
-        tick.Start();
+        Place();
+        Tick.Interval = 100; Tick.Start();
         poll = new System.Threading.Timer(_ => Poll(), null, 1500, 1500);
     }
-    protected override bool ShowWithoutActivation => true;
-    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8000000 | 0x8; return cp; } } // layered, click-through, tool, no-activate, topmost
 
-    static Region Round(Size s, int r) { using var p = new GraphicsPath(); p.AddArc(0, 0, r * 2, r * 2, 180, 90); p.AddArc(s.Width - r * 2, 0, r * 2, r * 2, 270, 90); p.AddArc(s.Width - r * 2, s.Height - r * 2, r * 2, r * 2, 0, 90); p.AddArc(0, s.Height - r * 2, r * 2, r * 2, 90, 90); p.CloseFigure(); return new Region(p); }
+    Rectangle Area => Screen.PrimaryScreen.WorkingArea;
+    void Place() {
+        var sz = Measure(); var wa = Area;
+        Pos = compact ? new Point(wa.Right - sz.Width + (int)(M * 0.4f), wa.Bottom - sz.Height + (int)(M - 16 * S)) : new Point(wa.Right - sz.Width + (int)(M * 0.2f), wa.Top + (int)(4 * S));
+    }
+    float FullW => 372 * S;
+    protected override Size Measure() {
+        if (compact) return new Size((int)(BadgeW() + 2 * M), (int)(46 * S + M * 1.7f));
+        // as tall as its content, never taller than the screen
+        int apps = snapshot.Count(z => !z.Microsoft), ev = Math.Max(1, Math.Min(6, NewEvents().Count));
+        float h = (18 + 52 + 84 + 40 + 36 + 26 + apps * 20 + 10 + 26 + ev * 20 + 16) * S;
+        return new Size((int)(FullW + 2 * M), (int)Math.Min(h + M * 1.7f, Area.Height - 8 * S));
+    }
+    float BadgeW() => 470 * S;
+    protected override float Radius(RectangleF card) => 5 * S;
 
     void Poll() {
         try {
-            var now = Procs.Now();
-            var at = DateTime.Now - start;
+            var now = Procs.Now(); var at = DateTime.Now - start;
             lock (events) {
                 foreach (var (pid, i) in now) if (!known.ContainsKey(pid)) events.Add((i, true, at));
                 foreach (var (pid, i) in known) if (!now.ContainsKey(pid)) events.Add((i, false, at));
@@ -98,7 +225,7 @@ sealed class VerifiedPanel : Form {
             known = now;
         } catch { }
     }
-    void CheckCompact() {
+    protected override void Step() {
         if (compact) return;
         bool gameUp = false;
         try {
@@ -107,62 +234,105 @@ sealed class VerifiedPanel : Form {
             gameUp = string.Equals(p.ProcessName + ".exe", gameExe, StringComparison.OrdinalIgnoreCase);
         } catch { }
         if (gameUp) gameSince ??= DateTime.Now; else gameSince = null;
-        if (gameSince != null && (DateTime.Now - gameSince.Value).TotalSeconds > 20) {
-            compact = true;
-            var wa = Screen.PrimaryScreen.WorkingArea;
-            Bounds = new Rectangle(wa.Right - 330, wa.Bottom - 74, 316, 60);
-            Region = Round(Size, 12);
-        }
+        if (gameSince != null && (DateTime.Now - gameSince.Value).TotalSeconds > 20) { compact = true; Place(); }
     }
 
-    protected override void OnPaint(PaintEventArgs e) {
-        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        var white = Brushes.WhiteSmoke; using var dim = new SolidBrush(Color.FromArgb(150, 150, 158)); using var acc = new SolidBrush(Color.FromArgb(166, 138, 249));
-        using var red = new SolidBrush(Color.FromArgb(251, 70, 76)); using var green = new SolidBrush(Color.FromArgb(68, 207, 110)); using var warn = new SolidBrush(Color.FromArgb(224, 172, 0));
-        var now = DateTime.Now; var el = now - start;
-        string clock = now.ToString("yyyy-MM-dd HH:mm:ss.f"), elapsed = $"{(int)el.TotalHours:00}:{el.Minutes:00}:{el.Seconds:00}";
+    protected override void Draw(Graphics g, RectangleF c) {
+        var now = DateTime.Now; var el = now - start; bool blink = (int)(el.TotalMilliseconds / 600) % 2 == 0;
         string sid = ((string)session["id"] ?? "").ToUpperInvariant();
-        if (compact) {
-            if ((int)(el.TotalSeconds * 2) % 2 == 0) g.FillEllipse(red, 14, 14, 10, 10);
-            g.DrawString("BEDROCK VERIFIED", fHead, acc, 30, 10);
-            g.DrawString(elapsed, fMono, white, 190, 9);
-            g.DrawString($"{clock}  ·  {sid}", fSmall, dim, 14, 34);
-            int n; lock (events) n = events.Count(x => x.started && !x.info.Microsoft);
-            g.DrawString(n == 0 ? "no new apps" : $"+{n} app{(n == 1 ? "" : "s")}", fSmall, n == 0 ? green : warn, 238, 34);
-            return;
-        }
-        float y = 16;
-        if (logo != null) g.DrawImage(logo, 16, y, 26, 26);
-        g.DrawString("BEDROCK · VERIFIED SESSION", fHead, acc, 50, y + 1);
-        g.DrawString("Recording started before the game", fSmall, dim, 50, y + 17); y += 46;
+        Card(g, c, Radius(c));
+        if (compact) { DrawBadge(g, c, now, el, blink, sid); return; }
+
+        float x = c.X + 20 * S, r = c.Right - 20 * S, y = c.Y + 18 * S;
+        // header
+        LogoTile(g, new RectangleF(x, y, 34 * S, 34 * S));
+        Text(g, "Verified session", fTitle, Ink, new RectangleF(x + 46 * S, y - 1 * S, 200 * S, 20 * S));
+        Text(g, "BEDROCK PRE-RECORD", fCaps, Accent, new RectangleF(x + 46 * S, y + 18 * S, 170 * S, 16 * S));
+        RecBadge(g, r, y + 17 * S, Elapsed(el), blink);
+        y += 52 * S;
+
+        // game card
+        var gc = new RectangleF(x, y, r - x, 70 * S);
+        using (var p = Round(gc, 4 * S)) using (var b = new SolidBrush(Color.FromArgb(16, 255, 255, 255))) g.FillPath(b, p);
+        var icon = new RectangleF(gc.X + 12 * S, gc.Y + 12 * S, 46 * S, 46 * S);
+        if (gameIcon != null) { using var p = Round(icon, 4 * S); var st = g.Save(); g.SetClip(p); g.DrawImage(gameIcon, icon); g.Restore(st); }
+        else { using var p = Round(icon, 4 * S); using var b = new SolidBrush(Color.FromArgb(40, Accent)); g.FillPath(b, p); Text(g, "▶", F(18, FontStyle.Bold), Accent, icon, new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }); }
         var game = session["game"] as JsonObject;
-        g.DrawString((string)game?["name"] ?? "Game not set", fBig, white, 16, y); y += 30;
-        if (game?["placeId"] != null) { g.DrawString($"Place {game["placeId"]}   ·   Universe {game["universeId"]}", fText, dim, 16, y); y += 20; }
-        var user = (string)session["username"]; var mode = (string)session["usernameMode"];
-        if (!string.IsNullOrEmpty(user) || mode == "hide") { g.DrawString(mode == "hash" ? $"Player (hashed): {((string)session["usernameSha256"] ?? "")[..Math.Min(16, ((string)session["usernameSha256"] ?? "").Length)]}…" : mode == "hide" ? "Player: hidden" : $"Player: {user}", fText, dim, 16, y); y += 20; }
-        y += 6;
-        g.DrawString(clock, fMono, white, 16, y); g.DrawString(elapsed, fMono, acc, 300, y); y += 22;
-        g.DrawString($"Session {sid}   ·   apps hash {SnapshotSha[..12]}…", fSmall, dim, 16, y); y += 26;
-        using var line = new Pen(Color.FromArgb(40, 255, 255, 255)); g.DrawLine(line, 16, y, Width - 16, y); y += 10;
-        var others = snapshot.Where(x => !x.Microsoft).ToList();
-        g.DrawString($"RUNNING WHEN RECORDING STARTED  ·  {others.Count} apps + {snapshot.Count - others.Count} Windows", fHead, dim, 16, y); y += 20;
-        foreach (var p in others) {
-            if (y > Height - 170) { g.DrawString($"…and {others.Count - others.IndexOf(p)} more (all listed in the session file)", fSmall, dim, 16, y); y += 18; break; }
-            g.DrawString(p.Name, fText, white, 16, y);
-            var tag = p.Signed ? p.Publisher : $"{p.Publisher} · not signed";
-            var size = g.MeasureString(tag, fSmall);
-            g.DrawString(tag, fSmall, p.Signed ? dim : warn, Width - 16 - Math.Min(size.Width, 210), y + 2);
-            y += 18;
+        float tx = icon.Right + 12 * S, tw = gc.Right - tx - 10 * S;
+        Text(g, (string)game?["name"] ?? "Game not set", fName, Ink, new RectangleF(tx, gc.Y + 10 * S, tw, 22 * S));
+        var line2 = game?["placeId"] != null ? $"{game["platform"] ?? "Roblox"}  ·  Place {game["placeId"]}" : (string)game?["platform"] ?? "Desktop";
+        Text(g, line2, fSmall, Dim, new RectangleF(tx, gc.Y + 31 * S, tw, 16 * S));
+        var user = (string)session["username"]; var mode = (string)session["usernameMode"]; var sha = (string)session["usernameSha256"] ?? "";
+        var who = mode == "hide" || string.IsNullOrEmpty(user) && sha.Length == 0 ? "Player hidden" : mode == "hash" ? $"Player  {sha[..Math.Min(12, sha.Length)]}…  (hashed)" : $"Player  {user}";
+        Text(g, who, fSmall, Dim, new RectangleF(tx, gc.Y + 47 * S, tw, 16 * S));
+        y += 84 * S;
+
+        // live clock (cuts show as jumps)
+        Text(g, now.ToString("HH:mm:ss.f"), fClock, Ink, new RectangleF(x, y, 220 * S, 34 * S), Mid);
+        Text(g, now.ToString("ddd d MMM yyyy"), fSmall, Dim, new RectangleF(r - 140 * S, y, 140 * S, 34 * S), EllR);
+        y += 40 * S;
+        float cx = x;
+        foreach (var (k, v) in new[] { ("SESSION", sid), ("APPS", SnapshotSha[..8].ToUpperInvariant()) }) {
+            using var fk = F(9.5f, FontStyle.Bold);
+            float w = W(g, k, fk) + W(g, v, fMonoS) + 26 * S;
+            Pill(g, new RectangleF(cx, y, w, 22 * S), Color.FromArgb(16, 255, 255, 255));
+            Text(g, k, fk, Faint, new RectangleF(cx + 10 * S, y, 80 * S, 22 * S), Mid);
+            Text(g, v, fMonoS, Ink, new RectangleF(cx + 14 * S + W(g, k, fk), y, 120 * S, 22 * S), Mid);
+            cx += w + 8 * S;
         }
-        y += 8; g.DrawLine(line, 16, y, Width - 16, y); y += 10;
-        g.DrawString("SINCE THE START", fHead, dim, 16, y); y += 20;
-        List<(Procs.Info info, bool started, TimeSpan at)> ev; lock (events) ev = events.Where(x => !x.info.Microsoft || x.info.Name.StartsWith("Roblox", StringComparison.OrdinalIgnoreCase)).TakeLast(8).ToList();
-        if (ev.Count == 0) g.DrawString("Nothing has started or stopped.", fText, green, 16, y);
-        foreach (var x in ev) {
-            g.DrawString($"{(x.started ? "+" : "−")} {x.info.Name}", fText, x.started ? white : dim, 16, y);
-            g.DrawString($"{(int)x.at.TotalMinutes:00}:{x.at.Seconds:00}", fSmall, dim, Width - 56, y + 2);
-            y += 18;
+        y += 36 * S;
+
+        // what was running
+        var others = snapshot.Where(z => !z.Microsoft).ToList();
+        Section(g, x, r, ref y, "RUNNING AT START", $"{others.Count} apps · {snapshot.Count - others.Count} Windows");
+        var ev = NewEvents().TakeLast(6).ToList();
+        float reserve = (10 + 26 + Math.Max(1, ev.Count) * 20 + 14) * S;
+        int room = Math.Max(3, (int)((c.Bottom - y - reserve) / (20 * S)));
+        for (int i = 0; i < others.Count; i++) {
+            if (i == room - 1 && others.Count > room) { Text(g, $"+ {others.Count - i} more  ·  full list saved with the video", fSmall, Faint, new RectangleF(x, y, r - x, 20 * S)); y += 20 * S; break; }
+            var pi = others[i];
+            bool own = pi.Publisher.StartsWith("Bedrock");
+            Dot(g, own ? Accent : pi.Signed ? Ok : Warn, x + 4 * S, y + 10 * S, 3.2f * S);
+            Text(g, pi.Name, fBody, Ink, new RectangleF(x + 14 * S, y, (r - x) * 0.55f, 20 * S));
+            Text(g, pi.Signed ? pi.Publisher : pi.Publisher + " · unsigned", fSmall, pi.Signed ? Faint : Warn, new RectangleF(x + (r - x) * 0.5f, y, (r - x) * 0.5f, 20 * S), EllR);
+            y += 20 * S;
         }
+        y += 10 * S;
+        Section(g, x, r, ref y, "SINCE THE START", ev.Count == 0 ? "" : $"{ev.Count(z => z.started)} started");
+        if (ev.Count == 0) { Dot(g, Ok, x + 4 * S, y + 10 * S, 3.2f * S); Text(g, "Nothing has started or stopped", fBody, Ok, new RectangleF(x + 14 * S, y, r - x, 20 * S)); }
+        foreach (var z in ev) {
+            Text(g, (z.started ? "+  " : "−  ") + z.info.Name, fBody, z.started ? Ink : Dim, new RectangleF(x, y, (r - x) - 60 * S, 20 * S));
+            Text(g, $"{(int)z.at.TotalMinutes:00}:{z.at.Seconds:00}", fMonoS, Faint, new RectangleF(r - 60 * S, y, 60 * S, 20 * S), EllR);
+            y += 20 * S;
+        }
+    }
+    // programs that started/stopped, minus Windows and Bedrock's own helpers
+    List<(Procs.Info info, bool started, TimeSpan at)> NewEvents() { lock (events) return events.Where(z => !z.info.Microsoft && !z.info.Publisher.StartsWith("Bedrock")).ToList(); }
+    void Section(Graphics g, float x, float r, ref float y, string title, string right) {
+        Text(g, title, fCaps, Faint, new RectangleF(x, y, 200 * S, 18 * S));
+        if (right.Length > 0) Text(g, right, fSmall, Faint, new RectangleF(r - 200 * S, y, 200 * S, 18 * S), EllR);
+        y += 22 * S;
+        using var pen = new Pen(Color.FromArgb(18, 255, 255, 255), 1 * S); g.DrawLine(pen, x, y - 3 * S, r, y - 3 * S);
+        y += 4 * S;
+    }
+    void DrawBadge(Graphics g, RectangleF c, DateTime now, TimeSpan el, bool blink, string sid) {
+        float cy = c.Y + c.Height / 2, x = c.X + 8 * S;
+        LogoTile(g, new RectangleF(x, cy - 15 * S, 30 * S, 30 * S)); x += 40 * S;
+        Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), x + 4 * S, cy, 4.5f * S); x += 14 * S;
+        Text(g, Elapsed(el), fBadge, Ink, new RectangleF(x, c.Y, 90 * S, c.Height), Mid); x += W(g, "00:00:00", fBadge) + 14 * S;
+        using var sep = new Pen(Color.FromArgb(30, 255, 255, 255), 1 * S);
+        g.DrawLine(sep, x, cy - 11 * S, x, cy + 11 * S); x += 12 * S;
+        Text(g, now.ToString("HH:mm:ss.f"), fBadge, Dim, new RectangleF(x, c.Y, 110 * S, c.Height), Mid); x += W(g, "00:00:00.0", fBadge) + 14 * S;
+        g.DrawLine(sep, x, cy - 11 * S, x, cy + 11 * S); x += 12 * S;
+        using var fk = F(10, FontStyle.Bold);
+        Text(g, "VERIFIED", fk, Accent, new RectangleF(x, c.Y, 70 * S, c.Height), Mid); x += W(g, "VERIFIED", fk) + 6 * S;
+        Text(g, sid[..Math.Min(6, sid.Length)], fMonoS, Dim, new RectangleF(x, c.Y, 60 * S, c.Height), Mid);
+        int n = NewEvents().Count(z => z.started);
+        var tag = n == 0 ? "no new apps" : $"+{n} app{(n == 1 ? "" : "s")}";
+        float tw = W(g, tag, fSmall) + 18 * S;
+        var pr = new RectangleF(c.Right - tw - 12 * S, cy - 11 * S, tw, 22 * S);
+        Pill(g, pr, Color.FromArgb(34, n == 0 ? Ok : Warn));
+        Text(g, tag, fSmall, n == 0 ? Ok : Warn, new RectangleF(pr.X + 9 * S, pr.Y, tw, pr.Height), Mid);
     }
 
     public JsonObject Integrity() {
@@ -173,31 +343,88 @@ sealed class VerifiedPanel : Form {
             ["events"] = ev,
         };
     }
-    protected override void OnFormClosed(FormClosedEventArgs e) { tick.Dispose(); poll.Dispose(); base.OnFormClosed(e); }
+    protected override void OnFormClosed(FormClosedEventArgs e) { poll.Dispose(); gameIcon?.Dispose(); base.OnFormClosed(e); }
 }
 
-/// small notice that never appears in recordings (excluded from capture)
-sealed class Toast : Form {
-    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
-    readonly string text, sub;
-    public Toast(string text, string sub) {
-        this.text = text; this.sub = sub;
-        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(28, 28, 31); Opacity = 0.97; DoubleBuffered = true;
-        var wa = Screen.PrimaryScreen.WorkingArea; Bounds = new Rectangle(wa.Left + (wa.Width - 360) / 2, wa.Top + 24, 360, 58);
-        using var p = new GraphicsPath(); int r = 14; p.AddArc(0, 0, r * 2, r * 2, 180, 90); p.AddArc(Width - r * 2, 0, r * 2, r * 2, 270, 90); p.AddArc(Width - r * 2, Height - r * 2, r * 2, r * 2, 0, 90); p.AddArc(0, Height - r * 2, r * 2, r * 2, 90, 90); Region = new Region(p);
-        var t = new System.Windows.Forms.Timer { Interval = 2600 }; t.Tick += (_, _) => { t.Dispose(); Close(); }; t.Start();
+/// Medal-style notice in the top-right corner. Never appears in recordings (excluded from capture). Slides in,
+/// stacks with others, fades out.
+sealed class Toast : GlassWindow {
+    public enum Kind { Saved, Rec, Info, Warn }
+    static readonly List<Toast> open = new();
+    readonly string title, sub; readonly Kind kind;
+    readonly DateTime born = DateTime.Now; readonly double life;
+    float slot, slotNow = -1;
+    readonly Font fT, fS;
+    Toast(string title, string sub, Kind kind) {
+        this.title = title; this.sub = sub; this.kind = kind;
+        life = kind == Kind.Warn ? 4.5 : 2.8;
+        fT = F(14, FontStyle.Bold); fS = F(12);
+        Tick.Interval = 16; Tick.Start();
     }
-    protected override bool ShowWithoutActivation => true;
-    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x20 | 0x80 | 0x8000000 | 0x8 | 0x80000; return cp; } }
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); SetWindowDisplayAffinity(Handle, 0x11); }
-    protected override void OnPaint(PaintEventArgs e) {
-        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        using var acc = new SolidBrush(Color.FromArgb(138, 92, 245)); g.FillEllipse(acc, 16, 21, 16, 16);
-        using var f1 = new Font("Inter", 10.5f, FontStyle.Bold); using var f2 = new Font("Inter", 8.5f);
-        g.DrawString(text, f1, Brushes.WhiteSmoke, 42, 10); using var dim = new SolidBrush(Color.FromArgb(160, 160, 168)); g.DrawString(sub, f2, dim, 42, 31);
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Hide(Handle); }
+    protected override Size Measure() => new((int)(344 * S + 2 * M), (int)(68 * S + M * 1.7f));
+    protected override void Step() {
+        var t = (DateTime.Now - born).TotalSeconds;
+        double a = t < 0.18 ? t / 0.18 : t > life ? Math.Max(0, 1 - (t - life) / 0.3) : 1;
+        if (a <= 0 && t > life) { Close(); return; }
+        Opacity255 = (byte)(255 * Ease(a));
+        int i = open.IndexOf(this); slot = Math.Max(0, i);
+        slotNow = slotNow < 0 ? slot : slotNow + (slot - slotNow) * 0.25f;
+        var wa = Screen.PrimaryScreen.WorkingArea; var sz = Measure();
+        float slide = (float)(1 - Ease(Math.Min(1, t / 0.22))) * 40 * S;
+        Pos = new Point((int)(wa.Right - sz.Width + M * 0.4f + slide), (int)(wa.Top + 46 * S + slotNow * 74 * S));
     }
-    public static void Show(Form owner, string text, string sub = "") { if (owner.InvokeRequired) { owner.BeginInvoke(() => Show(owner, text, sub)); return; } new Toast(text, sub).Show(); }
+    static double Ease(double x) => 1 - Math.Pow(1 - Math.Clamp(x, 0, 1), 3);
+    protected override void Draw(Graphics g, RectangleF c) {
+        Card(g, c, 5 * S);
+        var col = kind switch { Kind.Saved => Ok, Kind.Rec => Rec, Kind.Warn => Warn, _ => Accent };
+        var tile = new RectangleF(c.X + 14 * S, c.Y + (c.Height - 40 * S) / 2, 40 * S, 40 * S);
+        if (kind == Kind.Info) LogoTile(g, tile);
+        else {
+            using (var p = Round(tile, 4 * S)) using (var b = new SolidBrush(Color.FromArgb(40, col))) g.FillPath(b, p);
+            float cx = tile.X + tile.Width / 2, cy = tile.Y + tile.Height / 2;
+            using var pen = new Pen(col, 2.6f * S) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            if (kind == Kind.Saved) g.DrawLines(pen, new[] { new PointF(cx - 8 * S, cy), new PointF(cx - 2.5f * S, cy + 5.5f * S), new PointF(cx + 8.5f * S, cy - 6 * S) });
+            else if (kind == Kind.Rec) { Dot(g, col, cx, cy, 7 * S); using var ring = new Pen(Color.FromArgb(90, col), 2 * S); g.DrawEllipse(ring, cx - 11 * S, cy - 11 * S, 22 * S, 22 * S); }
+            else { g.DrawLine(pen, cx, cy - 8 * S, cx, cy + 2 * S); Dot(g, col, cx, cy + 7.5f * S, 1.8f * S); }
+        }
+        float tx = tile.Right + 13 * S, tw = c.Right - tx - 14 * S;
+        bool two = !string.IsNullOrEmpty(sub);
+        Text(g, title, fT, Ink, new RectangleF(tx, two ? c.Y + 13 * S : c.Y, tw, two ? 20 * S : c.Height));
+        if (two) Text(g, sub, fS, Dim, new RectangleF(tx, c.Y + 34 * S, tw, 18 * S));
+        // a thin bar showing how long it stays
+        var t = (DateTime.Now - born).TotalSeconds;
+        float left = (float)Math.Clamp(1 - t / life, 0, 1);
+        using var bar = new SolidBrush(Color.FromArgb(110, col));
+        g.FillRectangle(bar, c.X + 16 * S, c.Bottom - 3 * S, (c.Width - 32 * S) * left, 1.6f * S);
+    }
+    protected override void OnShown(EventArgs e) { open.Add(this); Step(); base.OnShown(e); }
+    protected override void OnFormClosed(FormClosedEventArgs e) { open.Remove(this); base.OnFormClosed(e); }
+    public static void Show(Form owner, string text, string sub = "", Kind kind = Kind.Info) {
+        if (owner.InvokeRequired) { owner.BeginInvoke(() => Show(owner, text, sub, kind)); return; }
+        while (open.Count >= 4) open[0].Close();
+        new Toast(text, sub, kind).Show();
+    }
+}
+
+/// a small "● REC 00:12:34" pill for normal recordings - only you see it (excluded from capture)
+sealed class RecPill : GlassWindow {
+    readonly DateTime since; readonly string label;
+    public RecPill(DateTime since, string label) { this.since = since; this.label = label; Tick.Interval = 250; Tick.Start(); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Hide(Handle); }
+    protected override Size Measure() => new((int)(176 * S + 2 * M), (int)(34 * S + M * 1.7f));
+    protected override float Radius(RectangleF card) => 5 * S;
+    protected override void Step() { var wa = Screen.PrimaryScreen.WorkingArea; var sz = Measure(); Pos = new Point((int)(wa.Right - sz.Width + M * 0.4f), (int)(wa.Top - M * 0.3f + 6 * S)); }
+    protected override void OnShown(EventArgs e) { Step(); base.OnShown(e); }
+    protected override void Draw(Graphics g, RectangleF c) {
+        Card(g, c, 5 * S);
+        var el = DateTime.Now - since; bool blink = (int)(el.TotalMilliseconds / 600) % 2 == 0;
+        float cy = c.Y + c.Height / 2;
+        Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), c.X + 17 * S, cy, 4.5f * S);
+        using var f = F(10.5f, FontStyle.Bold); using var m = Mono(12.5f);
+        Text(g, label, f, Color.FromArgb(255, 205, 210), new RectangleF(c.X + 28 * S, c.Y, 80 * S, c.Height), Mid);
+        Text(g, Elapsed(el), m, Ink, new RectangleF(c.Right - 86 * S, c.Y, 80 * S, c.Height), Mid);
+    }
 }
 
 public static class Hotkeys {

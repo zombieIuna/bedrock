@@ -42,6 +42,8 @@ public static class Recorder {
         }
     }
     public static bool Running => ff != null && !ff.HasExited;
+    public static DateTime? Since => current?.Started;
+    public static string Mode => (string)current?.Session["mode"];
 
     // FFmpeg lives in a job that is closed with Bedrock: if Bedrock ends in any way (crash, Task Manager), the
     // capture ends too - nothing keeps recording in the background
@@ -371,7 +373,22 @@ public static class Recorder {
             if (double.TryParse(o, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d)) session["duration"] = Math.Round(d, 1);
         } catch { }
         session["size"] = new FileInfo(path).Length;
-        if (DateTime.TryParse((string)session["started"], out var t0) && DateTime.TryParse((string)session["ended"], out var t1) && PingMeter.For(t0, t1) is JsonObject ping) session["ping"] = ping;
+        if (DateTime.TryParse((string)session["started"], out var t0) && DateTime.TryParse((string)session["ended"], out var t1)) {
+            if (PingMeter.For(t0, t1) is JsonObject ping) session["ping"] = ping;
+            // leaving and rejoining servers during the recording (times from Roblox's own log)
+            var ev = Roblox.Events(t0, t1);
+            if (ev.Count > 0) {
+                var gamePlace = (long?)session["game"]?["placeId"];
+                session["servers"] = new JsonObject {
+                    ["joins"] = ev.Count(e => e.Kind == "join"), ["leaves"] = ev.Count(e => e.Kind == "leave"),
+                    ["events"] = new JsonArray(ev.Select(e => {
+                        var j = new JsonObject { ["t"] = Math.Max(0, Math.Round((e.At - t0).TotalSeconds)), ["event"] = e.Kind };
+                        if (e.Place != null && gamePlace != null && e.Place != gamePlace) { j["otherGame"] = true; j["placeId"] = e.Place; }
+                        return (JsonNode)j;
+                    }).ToArray()),
+                };
+            }
+        }
         using (var f = File.OpenRead(path)) session["sha256"] = Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
         // username: shown, hashed or left out - as chosen
         var mode = (string)session["usernameMode"] ?? (string)Cfg["usernameMode"];

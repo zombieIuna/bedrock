@@ -602,7 +602,7 @@ VIEWS.settings = {
       </div>
       <div class="inrow"><span style="flex:1">Lock when idle for</span>${sel('s.autoLockMin', s.autoLockMin, [[0, 'Never'], [5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour']])}</div>
       ${sw('s.lockWithWindows', s.lockWithWindows, 'Lock when Windows locks', 'Win+L locks Bedrock too (needs an app password).')}
-      ${sw('captureOn', S.settings.captureShield, 'Hide Bedrock from screenshots and screen recording', 'Other apps (including OBS and the Snipping Tool) capture a blank window instead.')}
+      ${sw('captureOn', S.settings.captureShield, 'Hide Bedrock from screenshots and screen recording', 'Screenshots and recordings (OBS, Discord, the Snipping Tool, Bedrock\'s own recorder) show a black box where Bedrock is.')}
       ${sw('s.clearTempOnExit', s.clearTempOnExit, 'Delete decrypted temp files when Bedrock closes')}
       <div class="card" style="margin:10px 0">
         <div class="lbl">Protection on Windows</div>
