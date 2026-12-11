@@ -65,7 +65,7 @@ struct LinkInfo: Codable, Equatable {
     var hosts: [Host]
     var fingerprint: String
     var lastHost: String?
-    struct Host: Codable, Equatable { var a: String; var p: Int }
+    struct Host: Codable, Equatable, Hashable { var a: String; var p: Int }
 }
 
 struct AppState: Codable {

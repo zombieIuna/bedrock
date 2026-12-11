@@ -15,8 +15,10 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
   timestamped versions. Share links are rated for what they leak (a Drive link shows your Gmail).
 - **Game recordings**: cut/edit detection (picture and sound jumping together), game and version detection
   (Minecraft/Prism, Roblox), your own timestamps and notes, and an optional RFC 3161 trusted timestamp.
-- **Notes**: Obsidian-style Markdown notes with folders, tags, `[[links]]`, backlinks, tasks, split view and instant
-  search. Import from Notesnook, Notion, Obsidian, or text and HTML files. Encrypted on disk.
+- **Notes**: Obsidian-style live preview (Markdown renders as you type, marks show only on the line you're on),
+  `/` commands, `#tag` and `[[note]]` suggestions, right-click menus, folders, tags, backlinks, tasks and instant
+  search. Built-in plugins (Outline, Daily notes, Templates, Callouts, Focus mode), switchable in Settings; Bedrock
+  never runs downloaded plugin code. Import from Notesnook, Notion, Obsidian, or text and HTML files. Encrypted on disk.
 - **iPhone app**: notes (synced both ways), every rock with its hashes and share links, and on-device SHA-256
   checks. Pairs with one QR scan.
 
@@ -27,7 +29,8 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
 | Files you lock | Your chain: every layer has its own HKDF-Streebog key, and every chunk is MAC'd. Safety rests on the key, never on keeping the recipe secret. |
 | Everything Bedrock stores on the PC | One random 256-bit vault key, AES-256-GCM. The key is wrapped by Windows (DPAPI) or by your app password (Argon2id). Cloud logins use rclone's own config encryption with a vault-derived password. |
 | Bedrock while running (Windows) | Process DACLs, so other programs, even ones running as you, can't read or write its memory or its WebView2 helpers. DLL loading is limited to system and app folders, AppInit/global-hook injection is off, the window can be excluded from screen capture, and the data folder is readable by you only. **An administrator or kernel-level code can still get in**; nothing in user mode can stop that. |
-| Phone link | TLS with the PC's certificate pinned from the QR code (no CA involved), a one-time pairing code, and a random per-phone token (only its hash is stored). Works on home Wi-Fi or through your own domain and forwarded port. |
+| Phone link | TLS with the PC's certificate pinned from the QR code (no CA involved), a one-time pairing code, and a random per-phone token (only its hash is stored). The phone races every path (home Wi-Fi, mesh VPN such as Tailscale, an internet route such as a playit.gg tunnel or forwarded port) and keeps the first that answers, so it works with a VPN on either side, both or neither; a VPN or relay in between sees only ciphertext. Anonymous visitors get no answer, pairing exists only while a QR is on screen, and failed requests are slowed and banned. Unpairing on the phone also revokes it on the PC. |
+| WebView2 debug back doors | On start (before anything is decrypted) Bedrock checks for policies or environment variables that add `--remote-debugging-port` to WebView2 apps, which would let any local program read the page. It clears the environment ones and offers a one-click, Bedrock-only fix for the policy. Release builds have no debug switch. |
 | iPhone | The iOS sandbox, plus an AES-GCM sealed store whose key is in the Keychain (this device only, never backed up). Data Protection *Complete* keeps it unreadable while the phone is locked. Optional Face ID lock, and a privacy cover in the app switcher. |
 
 Kuznyechik and Magma are implemented from RFC 7801 and RFC 8891 and checked against their test vectors on every

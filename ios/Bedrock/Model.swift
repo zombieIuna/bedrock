@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import CryptoKit
 import UIKit
+import Network
 
 // MARK: - pinned TLS: only the PC whose certificate fingerprint came in the QR code is accepted
 final class Pinner: NSObject, URLSessionDelegate {
@@ -43,6 +44,7 @@ final class AppModel: ObservableObject {
         demo = ProcessInfo.processInfo.arguments.contains("-demo")
         state = demo ? Demo.state : Disk.load()
         locked = !demo && state.faceID
+        if !demo { watchNetwork() }
         if let s = ProcessInfo.processInfo.arguments.firstIndex(of: "-tab"), s + 1 < ProcessInfo.processInfo.arguments.count { tab = Int(ProcessInfo.processInfo.arguments[s + 1]) ?? 0 }
     }
 
@@ -84,55 +86,109 @@ final class AppModel: ObservableObject {
         let (d, resp) = try await session(link.fingerprint).data(for: r)
         return (d, (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
-    /// tries the last working address first, then each address from the QR
-    private func call(_ path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
-        guard var link = state.link, let tok = Keychain.get("token").flatMap({ String(data: $0, encoding: .utf8) }) else { throw LinkError.msg("Not paired with a PC.") }
+    /// Tries every path at once (home Wi-Fi, mesh VPN, internet route) and returns the first one that answers
+    /// through the pinned TLS connection. Any HTTP answer counts as "reachable"; the caller looks at the code.
+    private func race(_ link: LinkInfo, _ path: String, token: String?) async -> (Data, Int, LinkInfo.Host)? {
         var hosts = link.hosts
         if let last = link.lastHost, let i = hosts.firstIndex(where: { "\($0.a):\($0.p)" == last }) { hosts.insert(hosts.remove(at: i), at: 0) }
-        var lastErr: Error = LinkError.msg("Can't reach your PC.")
-        for h in hosts {
-            do {
-                let (d, code) = try await request(link, host: h, path, method: method, body: body, token: tok)
-                if code == 423 { throw LinkError.msg("Bedrock on your PC is locked. Unlock it there.") }
-                if code == 401 { throw LinkError.msg("Your PC removed this phone. Pair again.") }
-                if code >= 400 { throw LinkError.msg((try? JSONDecoder().decode([String: String].self, from: d))?["error"] ?? "Error \(code)") }
-                if link.lastHost != "\(h.a):\(h.p)" { link.lastHost = "\(h.a):\(h.p)"; state.link = link }
-                return d
-            } catch let e as LinkError { throw e } catch { lastErr = error }
+        return await withTaskGroup(of: (Data, Int, LinkInfo.Host)?.self) { g in
+            for (i, h) in hosts.enumerated() {
+                g.addTask { [weak self] in
+                    if i > 0 { try? await Task.sleep(nanoseconds: 120_000_000) } // small head start for the path that worked last time
+                    guard let self, let r = try? await self.request(link, host: h, path, token: token) else { return nil }
+                    return (r.0, r.1, h)
+                }
+            }
+            for await r in g { if let r { g.cancelAll(); return r } }
+            return nil
         }
-        throw LinkError.msg("Can't reach \(link.pc). Same Wi-Fi? Is Bedrock open with the phone link on? (\(lastErr.localizedDescription))")
+    }
+
+    static var phoneOnVPN: Bool {
+        guard let d = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], let scoped = d["__SCOPED__"] as? [String: Any] else { return false }
+        return scoped.keys.contains { k in ["tap", "tun", "ppp", "ipsec", "utun"].contains { k.hasPrefix($0) } }
+    }
+    private func unreachable(_ pc: String) -> LinkError {
+        AppModel.phoneOnVPN
+            ? .msg("Can't reach \(pc). This iPhone is on a VPN, which usually blocks your home network: set up the internet route on the PC (Phone → Set up the internet route) and pair again, or pause the VPN.")
+            : .msg("Can't reach \(pc). Is Bedrock open on the PC with the phone link on? Away from home you need the PC's internet route.")
+    }
+    private var token: String? { Keychain.get("token").flatMap { String(data: $0, encoding: .utf8) } }
+
+    /// finds the working path (and learns the PC's current routes) - run at the start of every sync
+    private func connect() async throws {
+        guard var link = state.link, let tok = token else { throw LinkError.msg("Not paired with a PC.") }
+        guard let got = await race(link, "/api/status", token: tok) else { throw unreachable(link.pc) }
+        let (d, code, h) = got
+        try check(code, d)
+        link.lastHost = "\(h.a):\(h.p)"
+        if let st = try? JSONDecoder().decode(Status.self, from: d), let routes = st.routes, !routes.isEmpty {
+            // keep the path that just worked even if the PC no longer lists it (e.g. a tunnel address)
+            var hs = routes; if !hs.contains(h) { hs.append(h) }
+            link.hosts = hs
+        }
+        state.link = link
+    }
+    struct Status: Codable { var routes: [LinkInfo.Host]? }
+    private func check(_ code: Int, _ d: Data) throws {
+        if code == 423 { throw LinkError.msg("Bedrock on your PC is locked. Unlock it there.") }
+        if code == 401 { throw LinkError.msg("Your PC removed this phone. Pair again.") }
+        if code >= 400 { throw LinkError.msg((try? JSONDecoder().decode([String: String].self, from: d))?["error"] ?? "The PC answered with error \(code).") }
+    }
+    /// one request on the path connect() picked
+    private func call(_ path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
+        guard let link = state.link, let tok = token else { throw LinkError.msg("Not paired with a PC.") }
+        let h = link.hosts.first { "\($0.a):\($0.p)" == link.lastHost } ?? link.hosts[0]
+        do { let (d, code) = try await request(link, host: h, path, method: method, body: body, token: tok); try check(code, d); return d }
+        catch let e as LinkError { throw e } catch { throw unreachable(link.pc) }
     }
 
     func pair(_ p: PairPayload) async throws {
         let link = LinkInfo(pc: p.n, hosts: p.h, fingerprint: p.fp)
+        // 1. find a path that really is this PC (pinned TLS), 2. use the one-time code on that path only
+        guard let got = await race(link, "/api/pair", token: nil) else { throw unreachable(p.n) }
+        let h = got.2
         let body = try JSONSerialization.data(withJSONObject: ["code": p.c, "device": UIDevice.current.name])
-        var lastErr: Error = LinkError.msg("Can't reach your PC.")
-        for h in p.h {
-            do {
-                let (d, code) = try await request(link, host: h, "/api/pair", method: "POST", body: body, token: nil)
-                guard code == 200, let o = try JSONSerialization.jsonObject(with: d) as? [String: Any], let tok = o["token"] as? String else {
-                    throw LinkError.msg((try? JSONDecoder().decode([String: String].self, from: d))?["error"] ?? "Pairing failed (\(code)).")
-                }
-                Keychain.set("token", Data(tok.utf8))
-                var l = link; l.lastHost = "\(h.a):\(h.p)"
-                state.link = l; state.lastPull = 0
-                // everything written before pairing goes to the PC on the first sync
-                for i in state.notes.indices { state.notes[i].dirty = true }
-                save()
-                await sync()
-                return
-            } catch let e as LinkError { throw e } catch { lastErr = error }
+        let d: Data, code: Int
+        do { (d, code) = try await request(link, host: h, "/api/pair", method: "POST", body: body, token: nil) } catch { throw unreachable(p.n) }
+        guard code == 200, let o = try JSONSerialization.jsonObject(with: d) as? [String: Any], let tok = o["token"] as? String else {
+            throw LinkError.msg(code == 404 ? "This QR code was already used or expired. Show a new one on the PC." : "Pairing failed (\(code)).")
         }
-        throw LinkError.msg("Couldn't reach \(p.n) at \(p.h.map { "\($0.a):\($0.p)" }.joined(separator: ", ")). Same Wi-Fi as the PC? (\(lastErr.localizedDescription))")
+        Keychain.set("token", Data(tok.utf8))
+        var l = link; l.lastHost = "\(h.a):\(h.p)"
+        state.link = l; state.lastPull = 0
+        for i in state.notes.indices { state.notes[i].dirty = true } // notes written before pairing go to the PC
+        save()
+        await sync()
     }
 
-    func unpair() { state.link = nil; Keychain.set("token", nil); state.rocks = []; save() }
+    /// tells the PC to forget this phone (no leftover access), then forgets the PC here
+    func unpair() async {
+        if state.link != nil, token != nil { _ = try? await call("/api/unpair", method: "POST", body: Data("{}".utf8)) }
+        state.link = nil; Keychain.set("token", nil); state.rocks = []; save()
+    }
+
+    // re-sync when the network changes (Wi-Fi <-> cellular, VPN on/off)
+    private let monitor = NWPathMonitor()
+    private var lastPath = ""
+    func watchNetwork() {
+        monitor.pathUpdateHandler = { [weak self] p in
+            let sig = "\(p.status)|\(p.availableInterfaces.map { $0.name }.joined(separator: ","))"
+            Task { @MainActor in
+                guard let self, sig != self.lastPath else { return }
+                let first = self.lastPath.isEmpty; self.lastPath = sig
+                if !first && p.status == .satisfied { try? await Task.sleep(nanoseconds: 1_500_000_000); await self.sync() }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "bedrock.net"))
+    }
 
     func sync() async {
         guard state.link != nil, !syncing, !demo else { return }
         syncing = true; syncError = nil
         defer { syncing = false }
         do {
+            try await connect()
             // 1. push what changed here
             let dirty = state.notes.filter { $0.dirty == true }
             var needFull = false

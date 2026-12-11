@@ -198,6 +198,7 @@ function renderSide() {
     head.innerHTML = `<span class="side-title">NOTES</span>
       <button class="ib sm" data-act="newNote" title="New note (Ctrl+N)">${ic('plus')}</button>
       <button class="ib sm" data-act="newFolder" title="New folder">${ic('files')}</button>
+      ${typeof PL === 'function' && PL().daily ? `<button class="ib sm" data-act="dailyNote" title="Today's note">${ic('clock')}</button>` : ''}
       <button class="ib sm" data-act="importNotes" title="Import (Notesnook, Notion, Obsidian, Markdown)">${ic('download')}</button>
       <button class="ib sm" data-act="collapseAll" title="Collapse all">${ic('layers')}</button>`;
     $('#tree-filter').placeholder = 'Search notes, #tags';
@@ -367,6 +368,7 @@ function palette(mode) {
         .map(e => ({ t: e.name, s: (e.meta?.game?.title ? e.meta.game.title + ' · ' : '') + short(e.id), icon: e.meta?.game ? 'film' : 'file', run: () => go('entry', e.id) }))];
     sel = Math.min(sel, Math.max(0, items.length - 1));
     $('#pal-list').innerHTML = items.map((it, i) => `<div class="pi ${i === sel ? 'on' : ''}" data-i="${i}">${ic(it.icon)}<span class="grow">${esc(it.t)}</span>${it.s ? `<span class="faint mono">${esc(it.s)}</span>` : ''}</div>`).join('') || `<div class="pi">No match</div>`;
+    $('#pal-list .pi.on')?.scrollIntoView({ block: 'nearest' });
   };
   draw();
   const inp = $('#pal'); inp.focus();
@@ -868,6 +870,19 @@ Object.assign(ACT, {
 });
 
 // ============================================================ CHAIN EDITOR
+const GRIP = '<svg class="i" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>';
+// drag a step by its grip onto another step of the same list
+let stepDrag = null;
+document.addEventListener('dragstart', e => { const g = e.target.closest?.('.grip'); if (!g) return; const st = g.closest('.step'); stepDrag = { list: st.dataset.list, i: +st.dataset.i }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/x-bedrock-step', '1'); e.dataTransfer.setDragImage(st, 20, 20); st.classList.add('dragging'); });
+document.addEventListener('dragover', e => { if (!stepDrag) return; const st = e.target.closest('.step[data-list]'); $$('.step.drop-to').forEach(x => x !== st && x.classList.remove('drop-to')); if (st && st.dataset.list === stepDrag.list) { e.preventDefault(); st.classList.add('drop-to'); } }, true);
+document.addEventListener('dragend', () => { stepDrag = null; $$('.step.dragging,.step.drop-to').forEach(x => x.classList.remove('dragging', 'drop-to')); });
+document.addEventListener('drop', e => {
+  if (!stepDrag) return; const st = e.target.closest('.step[data-list]'); e.preventDefault(); e.stopImmediatePropagation();
+  if (!st || st.dataset.list !== stepDrag.list) return;
+  const a = F().c[stepDrag.list]; const from = stepDrag.i, to = +st.dataset.i;
+  if (from !== to) { const [x] = a.splice(from, 1); a.splice(to, 0, x); F().dirty = true; rateChain(); rerender(); }
+  stepDrag = null;
+}, true);
 const KDFS = [['argon2id', 'Argon2id (memory-hard, recommended)'], ['scrypt', 'scrypt (memory-hard)'], ['pbkdf2-streebog512', 'PBKDF2-Streebog-512 (GOST R 50.1.111)'], ['pbkdf2-sha512', 'PBKDF2-SHA-512']];
 VIEWS.chain = {
   title: t => S.chains.find(c => c.id === t.arg)?.name || 'Chain',
@@ -879,7 +894,7 @@ VIEWS.chain = {
     const c = f.c; const r = f.rate;
     const num = (path, min, max, step = 1) => `<input class="in sm" type="number" min="${min}" max="${max}" step="${step}" data-m="${path}" value="${esc(getPath(f, path))}">`;
     const kdf = c.kdf.map((k, i) => `
-      <div class="step"><div class="sh"><span class="n">${i + 1}</span><b>Stretch the key</b><span class="faint">${i === 0 ? 'password + keyfiles in' : 'output of step ' + i + ' in'}</span>
+      <div class="step" data-list="kdf" data-i="${i}"><div class="sh"><span class="grip" draggable="true" title="Drag to reorder">${GRIP}</span><span class="n">${i + 1}</span><b>Stretch the key</b><span class="faint">${i === 0 ? 'password + keyfiles in' : 'output of step ' + i + ' in'}</span>
         <button class="ib sm" data-act="mv" data-arg="kdf:${i}:-1" title="Up">${ic('up')}</button><button class="ib sm" data-act="mv" data-arg="kdf:${i}:1" title="Down">${ic('down')}</button><button class="ib sm" data-act="rmStep" data-arg="kdf:${i}" title="Remove">${ic('x')}</button></div>
         <select class="in sm" data-m="c.kdf.${i}.algo">${KDFS.map(([v, l]) => `<option value="${v}" ${k.algo === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
         <div class="grid3" style="margin-top:8px">${k.algo === 'argon2id' ? `<div><span class="lbl small">Memory MiB</span>${num(`c.kdf.${i}.memoryMiB`, 8, 4096, 8)}</div><div><span class="lbl small">Passes</span>${num(`c.kdf.${i}.iterations`, 1, 64)}</div><div><span class="lbl small">Lanes</span>${num(`c.kdf.${i}.parallelism`, 1, 16)}</div>`
@@ -887,7 +902,7 @@ VIEWS.chain = {
           : `<div style="grid-column:span 2"><span class="lbl small">Iterations</span>${num(`c.kdf.${i}.iterations`, 1000, 50000000, 1000)}</div>`}</div>
       </div><div class="link-v"></div>`).join('');
     const layers = c.layers.map((l, i) => { const ci = S.ciphers.find(x => x.id === l); return `
-      <div class="step"><div class="sh"><span class="n">${c.kdf.length + i + 1}</span><b>Encrypt</b><span class="faint">layer ${i + 1}, own key</span>
+      <div class="step" data-list="layers" data-i="${i}"><div class="sh"><span class="grip" draggable="true" title="Drag to reorder">${GRIP}</span><span class="n">${c.kdf.length + i + 1}</span><b>Encrypt</b><span class="faint">layer ${i + 1}, own key</span>
         <button class="ib sm" data-act="mv" data-arg="layers:${i}:-1">${ic('up')}</button><button class="ib sm" data-act="mv" data-arg="layers:${i}:1">${ic('down')}</button><button class="ib sm" data-act="rmStep" data-arg="layers:${i}">${ic('x')}</button></div>
         <select class="in sm" data-m="c.layers.${i}">${S.ciphers.map(x => `<option value="${x.id}" ${x.id === l ? 'selected' : ''}>${esc(x.name)} — ${esc(x.origin)}</option>`).join('')}</select>
         <div class="origin" style="margin-top:6px">${esc(ci?.note || '')}${S.bench?.cipher?.[l] ? ` · ~${S.bench.cipher[l]} MB/s per core here` : ''}</div>
@@ -897,7 +912,7 @@ VIEWS.chain = {
       <input class="in" data-m="c.name" value="${esc(c.name)}" style="font-size:26px;font-weight:700;height:46px;background:none;padding:0;margin-bottom:12px">
       <div class="chain-wrap"><div>
         <div class="flow">
-          <div class="step kind-key"><div class="sh"><span class="n">K</span><b>What unlocks it</b></div>
+          <div class="step kind-key"><div class="sh"><b>What unlocks it</b></div>
             ${sw('c.needPassword', c.needPassword, 'Password')}
             <div class="inrow" style="margin:4px 0 8px"><span class="small" style="flex:1">Keyfiles required</span>${seg('c.needKeyfiles', c.needKeyfiles, [[0, 'None'], [1, '1'], [2, '2'], [3, '3']])}</div>
             <div class="inrow" style="margin:4px 0"><span class="small" style="flex:1">Chain secret (pepper)</span>${seg('pepper', f.pepper, [['none', 'None'], ...(src.hasPepper ? [['keep', 'Keep']] : []), ['new', src.hasPepper ? 'Replace' : 'Add']])}</div>
@@ -906,10 +921,10 @@ VIEWS.chain = {
           </div><div class="link-v"></div>
           ${kdf}<button class="btn sm ghost addstep" data-act="addKdf">${ic('plus')}Stretch step</button><div class="link-v"></div>
           ${layers}<button class="btn sm ghost addstep" data-act="addLayer">${ic('plus')}Cipher layer</button><div class="link-v"></div>
-          <div class="step kind-mac"><div class="sh"><span class="n">S</span><b>Seal every chunk</b><span class="faint">detects any change, cut or swap</span></div>
+          <div class="step kind-mac"><div class="sh"><b>Seal every chunk</b><span class="faint">detects any change, cut or swap</span></div>
             <select class="in sm" data-m="c.mac">${Object.entries(S.macs).map(([k, v]) => `<option value="${k}" ${k === c.mac ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>
             ${S.bench?.mac?.[c.mac] ? `<div class="origin" style="margin-top:6px">~${S.bench.mac[c.mac]} MB/s per core here</div>` : ''}</div><div class="link-v"></div>
-          <div class="step kind-out"><div class="sh"><span class="n">R</span><b>The .rock file</b></div>
+          <div class="step kind-out"><div class="sh"><b>The .rock file</b></div>
             <div class="inrow" style="margin:4px 0"><span class="small" style="flex:1">Chunk size</span>${seg('c.chunkKiB', c.chunkKiB, [[256, '256 KiB'], [1024, '1 MiB'], [4096, '4 MiB']])}</div>
             <div class="inrow" style="margin:4px 0"><span class="small" style="flex:1">Salt</span>${seg('c.saltBytes', c.saltBytes, [[16, '128 bit'], [32, '256 bit'], [64, '512 bit']])}</div>
             <div class="inrow" style="margin:4px 0"><span class="small" style="flex:1">Hide the exact size</span>${seg('c.padding', c.padding, [['none', 'Off'], ['padme', 'Padmé']])}</div>

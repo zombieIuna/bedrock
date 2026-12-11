@@ -48,7 +48,10 @@ public static class Harden {
     static bool Protect(IntPtr h) {
         try {
             if (procDacl == null) {
-                var sd = new RawSecurityDescriptor(ProcSddl);
+                // also name your account explicitly: if Bedrock was started from an elevated program its owner is
+                // Administrators, and Task Manager (as you) still has to be able to end it
+                var me = WindowsIdentity.GetCurrent().User.Value;
+                var sd = new RawSecurityDescriptor(ProcSddl + $"(A;;0x00121001;;;{me})");
                 procDacl = new byte[sd.DiscretionaryAcl.BinaryLength]; sd.DiscretionaryAcl.GetBinaryForm(procDacl, 0);
             }
             // SE_KERNEL_OBJECT = 6; DACL | PROTECTED_DACL
@@ -114,11 +117,49 @@ public static class Harden {
         } catch { Status["folderLocked"] = false; }
     }
 
+    // ---- WebView2 debug back doors: a policy or environment variable can add --remote-debugging-port to every
+    // WebView2 app, which lets any local program attach and read the page (your decrypted notes). Bedrock checks
+    // for it before anything is decrypted.
+    const string PolicyKey = @"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments";
+    static readonly string[] EnvKeys = { "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", "WEBVIEW2_USER_DATA_FOLDER", "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE" };
+    static bool Debuggy(string a) => a != null && (a.Contains("remote-debugging", StringComparison.OrdinalIgnoreCase) || a.Contains("remote-allow-origins", StringComparison.OrdinalIgnoreCase) || a.Contains("--enable-logging", StringComparison.OrdinalIgnoreCase));
+
+    /// clears WebView2 overrides from Bedrock's own environment (inherited from whatever launched it)
+    public static void ScrubEnvironment() { foreach (var k in EnvKeys) Environment.SetEnvironmentVariable(k, null); }
+
+    public sealed record Exposure(bool Exposed, string Hive, string Args, bool HasOverride);
+    public static Exposure DebugExposure() {
+        var exe = Path.GetFileName(Environment.ProcessPath ?? "Bedrock.exe");
+        foreach (var (hive, root) in new[] { ("HKLM", Microsoft.Win32.Registry.LocalMachine), ("HKCU", Microsoft.Win32.Registry.CurrentUser) }) {
+            using var k = root.OpenSubKey(PolicyKey);
+            if (k == null) continue;
+            var mine = k.GetValue(exe) as string; var all = k.GetValue("*") as string;
+            var eff = mine ?? all;
+            if (Debuggy(eff)) return new Exposure(true, hive, eff, mine != null);
+            if (mine != null || all != null) return new Exposure(false, hive, eff, mine != null);
+        }
+        return new Exposure(false, null, null, false);
+    }
+    /// one UAC prompt: give Bedrock its own (harmless) entry, which takes the place of the "*" entry for Bedrock only
+    public static bool WriteOverride(string hive) {
+        var exe = Path.GetFileName(Environment.ProcessPath ?? "Bedrock.exe");
+        return RegAdmin($"add \"{hive}\\{PolicyKey}\" /v \"{exe}\" /t REG_SZ /d \"--disable-background-networking\" /f");
+    }
+    public static bool RemoveGlobal(string hive) => RegAdmin($"delete \"{hive}\\{PolicyKey}\" /v \"*\" /f");
+    static bool RegAdmin(string args) {
+        try {
+            var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("reg.exe", args) { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden });
+            p.WaitForExit(60000); return p.ExitCode == 0;
+        } catch { return false; } // declined the UAC prompt
+    }
+
     public static JsonObject Report() {
         bool remote = false;
         try { CheckRemoteDebuggerPresent(GetCurrentProcess(), ref remote); } catch { }
         var r = (JsonObject)Status.DeepClone();
         r["debugger"] = IsDebuggerPresent() || remote;
+        var x = DebugExposure();
+        r["debugPort"] = x.Exposed; r["debugPolicy"] = x.Args != null && !x.HasOverride && x.Args.Length > 0 ? x.Args : null;
         r["platform"] = "windows";
         return r;
     }

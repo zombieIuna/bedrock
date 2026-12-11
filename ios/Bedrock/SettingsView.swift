@@ -48,7 +48,7 @@ struct SettingsView: View {
                 } footer: { Text("Bedrock 1.0 · notes \(m.notes.count) · rocks \(m.state.rocks.count)") }
             }
             .navigationTitle("Settings")
-            .confirmationDialog("Unpair from \(m.state.link?.pc ?? "PC")?", isPresented: $confirmUnpair, titleVisibility: .visible) { Button("Unpair", role: .destructive) { m.unpair() } } message: { Text("Notes stay on this phone. Remove the phone on the PC too.") }
+            .confirmationDialog("Unpair from \(m.state.link?.pc ?? "PC")?", isPresented: $confirmUnpair, titleVisibility: .visible) { Button("Unpair", role: .destructive) { Task { await m.unpair() } } } message: { Text("Notes stay on this phone. The PC forgets this phone too, so nothing is left behind.") }
             .confirmationDialog("Erase all Bedrock data on this phone?", isPresented: $confirmWipe, titleVisibility: .visible) { Button("Erase", role: .destructive) { Disk.wipe(); m.state = AppState() } } message: { Text("Notes that never synced to the PC are lost.") }
         }
     }

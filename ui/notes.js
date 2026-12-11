@@ -3,7 +3,7 @@
 
 // ============================================================ notes data
 S.notes = [];
-const NS = () => Object.assign({ fontSize: 16, lineHeight: 1.65, font: 'sans', width: 'readable', mode: 'edit', spellcheck: true, autoPair: true, sort: 'updated', confirmDelete: true, wordCount: true, newFolder: '', openLast: true, tabSize: 2, folders: [] }, S.settings.notes || {});
+const NS = () => Object.assign({ fontSize: 16, lineHeight: 1.65, font: 'sans', width: 'readable', mode: 'live', spellcheck: true, templateFolder: 'Templates', dailyFolder: 'Daily', autoPair: true, sort: 'updated', confirmDelete: true, wordCount: true, newFolder: '', openLast: true, tabSize: 2, folders: [] }, S.settings.notes || {});
 const noteById = id => S.notes.find(n => n.id === id);
 const newId = () => Date.now().toString(36) + '-' + crypto.getRandomValues(new Uint32Array(2)).reduce((a, x) => a + x.toString(36), '');
 const tagsOf = n => [...new Set([...(n.tags || []), ...[...(n.body || '').matchAll(/(?:^|\s)#([\p{L}\p{N}_\-/]+)/gu)].map(m => m[1])])];
@@ -121,23 +121,106 @@ document.addEventListener('click', e => {
     queueSave(n);
   }
 }, true);
+ACT.dailyNote = async () => {
+  if (!PL().daily) return notice('Turn on the Daily notes plugin in Settings → Notes.');
+  const folder = NS().dailyFolder || 'Daily', t = today();
+  let n = S.notes.find(x => noteTitle(x) === t && (x.folder || '') === folder);
+  if (!n) { const tpl = templates().find(x => /daily/i.test(noteTitle(x))); n = { id: newId(), title: t, body: tpl ? fillTemplate(tpl.body, t) : '', tags: [], folder }; S.notes.unshift(n); await persist(n); }
+  openNote(n.id);
+};
 ACT.newNoteTitled = async title => { const n = { id: newId(), title, body: '', tags: [], folder: noteById(tab().arg)?.folder || '' }; S.notes.unshift(n); await persist(n); openNote(n.id); };
 
 // ============================================================ note view
+const PLUGINS = [
+  ['live', 'Live preview', 'Markdown renders while you type; marks show only on the line you are on.'],
+  ['slash', 'Slash commands', 'Type / for headings, tasks, tables, callouts, dates and templates.'],
+  ['suggest', 'Suggestions', 'Type # for your tags or [[ for your notes.'],
+  ['callouts', 'Callouts', '> [!note], > [!tip], > [!warning] become coloured boxes.'],
+  ['outline', 'Outline', 'A list of the note\'s headings beside it - click to jump.'],
+  ['backlinks', 'Backlinks', 'Shows which notes link to this one.'],
+  ['daily', 'Daily notes', 'One note per day in your Daily folder (palette: "Open today\'s note").'],
+  ['templates', 'Templates', 'Notes in your Templates folder can be inserted anywhere ({{date}}, {{time}}, {{title}}).'],
+  ['focus', 'Focus mode', 'Dims every line except the one you are writing.'],
+];
+const PLUGIN_DEFAULTS = { live: true, slash: true, suggest: true, callouts: true, outline: true, backlinks: true, daily: true, templates: true, focus: false };
+const PL = () => ({ ...PLUGIN_DEFAULTS, ...(NS().plugins || {}) });
+let liveEd = null;
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const nowTime = () => new Date().toTimeString().slice(0, 5);
+function fillTemplate(body, title) { return (body || '').replace(/\{\{date\}\}/g, today()).replace(/\{\{time\}\}/g, nowTime()).replace(/\{\{title\}\}/g, title || ''); }
+const templates = () => S.notes.filter(n => (n.folder || '').split('/')[0] === (NS().templateFolder || 'Templates'));
+
+function slashItems(q) {
+  q = q.toLowerCase();
+  const it = [
+    { label: 'Heading 1', icon: 'text', hint: '#', insert: '# ' }, { label: 'Heading 2', icon: 'text', hint: '##', insert: '## ' }, { label: 'Heading 3', icon: 'text', hint: '###', insert: '### ' },
+    { label: 'Task', icon: 'check', hint: '- [ ]', insert: '- [ ] ' }, { label: 'Bulleted list', icon: 'layers', hint: '-', insert: '- ' }, { label: 'Numbered list', icon: 'layers', hint: '1.', insert: '1. ' },
+    { label: 'Quote', icon: 'text', hint: '>', insert: '> ' },
+    { label: 'Callout: note', icon: 'info', insert: '> [!note] ' }, { label: 'Callout: tip', icon: 'info', insert: '> [!tip] ' }, { label: 'Callout: warning', icon: 'alert', insert: '> [!warning] ' },
+    { label: 'Code block', icon: 'hash', hint: '```', insert: '```\n\n```', caret: 4 },
+    { label: 'Table', icon: 'layers', insert: '| Column | Column |\n| --- | --- |\n|  |  |', caret: 2 },
+    { label: 'Divider', icon: 'min', hint: '---', insert: '---\n' },
+    { label: 'Link to a note', icon: 'link', hint: '[[ ]]', insert: '[[]]', caret: 2 },
+    { label: "Today's date", icon: 'clock', hint: today(), insert: today() }, { label: 'Time', icon: 'clock', hint: nowTime(), insert: nowTime() },
+  ];
+  if (PL().templates) it.push({ label: 'Template…', icon: 'copy', run: ed => pickTemplate(ed) });
+  return it.filter(x => !q || x.label.toLowerCase().includes(q));
+}
+function noteItems(q) {
+  q = q.toLowerCase();
+  const r = S.notes.filter(n => !q || noteTitle(n).toLowerCase().includes(q)).sort((a, b) => b.updated - a.updated).slice(0, 10)
+    .map(n => ({ label: noteTitle(n), icon: 'text', hint: n.folder || '', insert: `[[${noteTitle(n)}]]` }));
+  if (q && !S.notes.some(n => noteTitle(n).toLowerCase() === q)) r.push({ label: `New note "${q}"`, icon: 'plus', insert: `[[${q}]]` });
+  return r;
+}
+function tagItems(q) {
+  q = q.toLowerCase(); const c = {};
+  for (const n of S.notes) for (const t of tagsOf(n)) c[t] = (c[t] || 0) + 1;
+  return Object.keys(c).filter(t => t.toLowerCase().startsWith(q) && t.toLowerCase() !== q).sort((a, b) => c[b] - c[a]).slice(0, 10).map(t => ({ label: '#' + t, icon: 'tag', hint: String(c[t]), insert: '#' + t + ' ' }));
+}
+function pickTemplate(ed) {
+  const ts = templates();
+  if (!ts.length) return notice(`No templates yet - put notes in a "${NS().templateFolder || 'Templates'}" folder.`);
+  const n = noteById(tab().arg);
+  modal(`<h2>Insert template</h2><div class="list">${ts.map(x => `<div class="row" data-tpl="${x.id}">${ic('copy')}<span class="grow t">${esc(noteTitle(x))}</span></div>`).join('')}</div>`, root => {
+    root.querySelector('.list').addEventListener('click', e => { const r = e.target.closest('[data-tpl]'); if (!r) return; root.innerHTML = ''; const tpl = noteById(r.dataset.tpl); const txt = fillTemplate(tpl.body, noteTitle(n)); if (ed?.insert) { ed.root.focus(); ed.insert(txt); } });
+  });
+}
+function openNoteByTitle(title) { const n = S.notes.find(x => noteTitle(x).toLowerCase() === title.toLowerCase()); if (n) openNote(n.id); else ACT.newNoteTitled(title); }
+function decorateCallouts(root) {
+  if (!PL().callouts) return;
+  root.querySelectorAll('blockquote').forEach(b => {
+    const p = b.querySelector('p'); const m = p?.innerHTML.match(/^\[!(\w+)\][+-]?\s*(.*?)(<br>|\n|$)/);
+    if (!m) return;
+    b.classList.add('callout', 'c-' + m[1].toLowerCase());
+    p.innerHTML = `<b class="ctl">${m[2] || m[1]}</b>` + (m[3] ? '<br>' : '') + p.innerHTML.slice(m[0].length);
+  });
+}
+function outlineHtml(n) {
+  const hs = []; let inCode = false;
+  (n.body || '').split('\n').forEach((l, i) => { if (/^\s*```/.test(l)) inCode = !inCode; const m = !inCode && l.match(/^(#{1,6})\s+(.+)$/); if (m) hs.push({ lv: m[1].length, t: m[2], line: i }); });
+  if (!hs.length) return '';
+  return `<aside class="note-outline"><div class="lbl">Outline</div>${hs.map(h => `<a class="ol-i" style="padding-left:${(h.lv - 1) * 12}px" data-act="jumpLine" data-arg="${h.line}">${esc(h.t.replace(/[*_`=~]/g, ''))}</a>`).join('')}</aside>`;
+}
+
 VIEWS.note = {
   title: t => noteById(t.arg) ? noteTitle(noteById(t.arg)) : 'Note',
   render(t) {
+    liveEd?.destroy(); liveEd = null;
     const n = noteById(t.arg);
     if (!n) return `<div class="page"><h1 class="title">Note not found</h1><p class="muted">It may have been deleted.</p></div>`;
-    const o = NS(); t.f.mode ??= o.mode;
-    const mode = t.f.mode;
-    const back = S.notes.filter(x => x.id !== n.id && (x.body || '').toLowerCase().includes('[[' + noteTitle(n).toLowerCase()));
+    const o = NS(), pl = PL();
+    let mode = t.f.mode ?? (o.mode === 'edit' || o.mode === 'split' ? 'live' : o.mode);
+    if (mode === 'live' && !pl.live) mode = 'source';
+    t.f.mode = mode;
+    const back = pl.backlinks ? S.notes.filter(x => x.id !== n.id && (x.body || '').toLowerCase().includes('[[' + noteTitle(n).toLowerCase())) : [];
     const folders = [...new Set([...o.folders, ...S.notes.map(x => x.folder).filter(Boolean)])].sort();
     const font = o.font === 'serif' ? '"Iowan Old Style", Georgia, serif' : o.font === 'mono' ? '"JetBrains Mono", "Cascadia Mono", Consolas, monospace' : 'inherit';
-    return `<div class="page note-page ${o.width === 'full' ? 'full' : ''}" style="--nfs:${o.fontSize}px;--nlh:${o.lineHeight};--nff:${font}">
+    const modes = [...(pl.live ? [['live', 'Live']] : []), ['source', 'Source'], ['read', 'Read']];
+    return `<div class="note-wrap">${pl.outline ? outlineHtml(n) : ''}<div class="page note-page ${o.width === 'full' ? 'full' : ''}" style="--nfs:${o.fontSize}px;--nlh:${o.lineHeight};--nff:${font}">
       <div class="note-bar"><div class="crumbs">${ic('text')}${esc(n.folder ? n.folder.split('/').join(' / ') : 'Notes')}</div><div class="grow"></div>
         <span class="faint small" id="note-saved">${n.updated ? 'Saved ' + when(new Date(n.updated).toISOString()) : ''}</span>
-        <div class="seg">${[['edit', 'Edit'], ['split', 'Split'], ['read', 'Read']].map(([v, l]) => `<button class="${mode === v ? 'on' : ''}" data-act="noteMode" data-arg="${v}">${l}</button>`).join('')}</div>
+        <div class="seg">${modes.map(([v, l]) => `<button class="${mode === v ? 'on' : ''}" data-act="noteMode" data-arg="${v}">${l}</button>`).join('')}</div>
         <button class="ib" data-act="noteMenu" title="More">${ic('settings')}</button></div>
       <input id="note-title" class="note-title" value="${esc(n.title || '')}" placeholder="Untitled" spellcheck="${o.spellcheck}">
       <div class="note-props">
@@ -147,21 +230,37 @@ VIEWS.note = {
         <span class="np link" data-act="pinNote">${n.pinned ? 'Unpin' : 'Pin'}</span>
       </div>
       <div class="note-body mode-${mode}">
-        ${mode !== 'read' ? `<textarea id="note-ed" class="note-ed" spellcheck="${o.spellcheck}" placeholder="Start writing… Markdown works: # heading, **bold**, - [ ] task, [[another note]], #tag">${esc(n.body || '')}</textarea>` : ''}
-        ${mode !== 'edit' ? `<div class="md" id="note-md">${mdHtml(n.body) || '<p class="faint">Empty note.</p>'}</div>` : ''}
+        ${mode === 'live' ? `<div id="note-live" class="lp md-live" spellcheck="${o.spellcheck}" data-ph="Start writing… try # heading, - [ ] task, / for commands"></div>` : ''}
+        ${mode === 'source' ? `<textarea id="note-ed" class="note-ed" spellcheck="${o.spellcheck}" placeholder="Start writing…">${esc(n.body || '')}</textarea>` : ''}
+        ${mode === 'read' ? `<div class="md" id="note-md">${mdHtml(n.body) || '<p class="faint">Empty note.</p>'}</div>` : ''}
       </div>
       ${back.length ? `<div class="backlinks"><div class="lbl">Linked from</div>${back.map(b => `<div class="row" data-act="note" data-arg="${b.id}">${ic('link')}<span class="grow t">${esc(noteTitle(b))}</span></div>`).join('')}</div>` : ''}
-    </div>`;
+    </div></div>`;
   },
   after(t) {
     const n = noteById(t.arg); if (!n) return;
-    const ti = $('#note-title'), ed = $('#note-ed'), md = $('#note-md');
-    const grow = () => { if (ed && t.f.mode === 'edit') { ed.style.height = 'auto'; ed.style.height = ed.scrollHeight + 'px'; } };
+    const o = NS(), pl = PL();
+    const ti = $('#note-title'), ed = $('#note-ed'), md = $('#note-md'), live = $('#note-live');
+    const refreshOutline = debounce(() => { const old = $('.note-outline'); const h = pl.outline ? outlineHtml(n) : ''; if (old) old.outerHTML = h || '<aside class="note-outline" style="display:none"></aside>'; else if (h) $('.note-wrap')?.insertAdjacentHTML('afterbegin', h); }, 400);
+    if (live) {
+      liveEd = new LiveEditor(live, n.body || '', {
+        plugins: pl, autoPair: o.autoPair, tabSize: o.tabSize,
+        onChange: txt => { n.body = txt; queueSave(n); wordCount(n); refreshOutline(); live.classList.toggle('empty', !txt); },
+        onLink: openNoteByTitle, onTag: tg => { ACT.side('notes'); ACT.tagFilter(tg); }, onUrl: u => /^https?:/.test(u) && call('openUrl', { url: u }),
+        slashItems, noteItems, tagItems,
+      });
+      live.classList.toggle('empty', !n.body);
+      live.addEventListener('keydown', e => {
+        if (e.ctrlKey && e.key.toLowerCase() === 'e') { e.preventDefault(); ACT.noteMode('read'); }
+        else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); persist(n).catch(fail); }
+      });
+    }
+    if (md) decorateCallouts(md);
+    const grow = () => { if (ed) { ed.style.height = 'auto'; ed.style.height = ed.scrollHeight + 'px'; } };
     grow();
     ti.addEventListener('input', () => { n.title = ti.value; queueSave(n); renderTabs(); renderSide(); });
-    ti.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); ed?.focus(); } });
-    const renderMd = debounce(() => { if (md) md.innerHTML = mdHtml(n.body) || '<p class="faint">Empty note.</p>'; }, 120);
-    ed?.addEventListener('input', () => { n.body = ed.value; grow(); queueSave(n); renderMd(); wordCount(n); });
+    ti.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); if (liveEd) { live.focus(); liveEd.place(0); } else ed?.focus(); } });
+    ed?.addEventListener('input', () => { n.body = ed.value; grow(); queueSave(n); wordCount(n); refreshOutline(); });
     ed?.addEventListener('keydown', e => editorKey(e, ed, n));
     ed?.addEventListener('paste', e => {
       const txt = e.clipboardData.getData('text/plain');
@@ -176,6 +275,11 @@ VIEWS.note = {
     if (!n.title && !n.body) ti.focus();
     wordCount(n);
   },
+};
+ACT.jumpLine = l => {
+  l = +l;
+  if (liveEd) { liveEd.root.focus(); liveEd.place(liveEd.glob(Math.min(l, liveEd.lines.length - 1), 0)); liveEd.lineEl(l)?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+  else { const ed = $('#note-ed'); if (ed) { const pos = (ed.value.split('\n').slice(0, l).join('\n').length) + (l ? 1 : 0); ed.focus(); ed.setSelectionRange(pos, pos); } }
 };
 function wordCount(n) {
   if (!NS().wordCount) return;
@@ -231,7 +335,7 @@ function editorKey(e, ed, n) {
   if (o.autoPair && Object.values(PAIRS).includes(e.key) && ed.value[ed.selectionStart] === e.key && ed.selectionStart === ed.selectionEnd) { e.preventDefault(); ed.selectionStart = ed.selectionEnd = ed.selectionStart + 1; }
 }
 Object.assign(ACT, {
-  noteMode: m => { tab().f.mode = m; rerender(); if (m !== 'read') setTimeout(() => $('#note-ed')?.focus()); },
+  noteMode: m => { tab().f.mode = m; rerender(); if (m === 'source') setTimeout(() => $('#note-ed')?.focus()); if (m === 'live') setTimeout(() => { $('#note-live')?.focus(); liveEd?.place(liveEd.text.length); }); },
   rmTag: t => { const n = noteById(tab().arg); n.tags = (n.tags || []).filter(x => x !== t); queueSave(n); rerender(); },
   pinNote: () => { const n = noteById(tab().arg); n.pinned = !n.pinned; queueSave(n); rerender(); renderSide(); },
   noteMenu: () => {
@@ -365,17 +469,30 @@ function syncEvent(ev) {
     notice(`Paired with ${ev.device}`, 'good');
     if (pairing) pairing.paired = ev.device;
     call('syncState').then(s => { S.sync = s; if (tab().view === 'phone') rerender(); });
+  } else if (ev.type === 'unpaired') {
+    notice(`${ev.device} unpaired itself`);
+    call('syncState').then(s => { S.sync = s; if (tab().view === 'phone') rerender(); });
   } else if (ev.type === 'notes') {
     call('notes').then(n => { const cur = tab().view === 'note' && document.activeElement?.id === 'note-ed'; S.notes = n; renderSide(); if (!cur && tab().view === 'note') rerender(); });
   } else if (ev.type === 'seen' && tab().view === 'phone') {
     const el = $('#link-anim'); el?.classList.add('ping'); setTimeout(() => el?.classList.remove('ping'), 900);
   }
 }
+// one quiet line about VPNs, only when something actually changes what works
+function vpnNotice(net, set) {
+  if (!net) return '';
+  const v = net.vpns || [];
+  if (net.pia && net.pia.state === 'Connected' && net.pia.allowLan === false)
+    return callout('warn', 'alert', 'PIA is blocking your home network', `In PIA: Settings → Network → turn on <b>Allow LAN Traffic</b>, or set up the internet route below. Until then the phone can only reach this PC ${set.host ? 'through the internet route' : 'nowhere'}.`);
+  if (v.length && !set.host)
+    return callout('info', 'shield', `${esc(v[0].name)} is on`, 'Your home Wi-Fi still works. If your iPhone is on a VPN too (or away from home), it needs the internet route below. Both sides can stay on their VPNs.');
+  return '';
+}
 VIEWS.phone = {
   title: 'Phone',
   render(t) {
     const st = S.sync || {}; const set = st.settings || {}; const f = t.f;
-    f.host ??= set.host || ''; f.port ??= set.port || 47615; f.extPort ??= set.extPort || '';
+    f.host ??= set.host || ''; f.port ??= set.port || 47615; f.extPort ??= set.extPort || ''; f.localPort ??= set.localPort || '';
     const devs = st.devices || [];
     const state = pairing?.paired ? 'done' : pairing ? 'wait' : devs.length ? 'linked' : 'idle';
     return `<div class="page">
@@ -399,15 +516,31 @@ VIEWS.phone = {
           </div></div>` : `<div class="btns"><button class="btn primary big" data-act="pairNew">${ic('phone')}${devs.length ? 'Pair another phone' : 'Pair your iPhone'}</button>${st.running ? '' : `<button class="btn" data-act="syncOn">Turn the link on</button>`}</div>`}
       <h2>Paired phones</h2>
       ${devs.length ? `<div class="list">${devs.map(d => `<div class="row static">${ic('phone')}<div class="grow"><div class="t">${esc(d.name)}</div><div class="s">paired ${when(d.paired)} · last seen ${when(d.lastSeen)}</div></div><button class="btn sm danger" data-act="devForget" data-arg="${esc(d.id)}">Remove</button></div>`).join('')}</div>` : '<p class="muted small">None yet.</p>'}
-      <h2>How the phone reaches this PC</h2>
-      ${sw('linkOn', st.running, 'Phone link on', 'Listens for paired phones while Bedrock is open and unlocked. A locked Bedrock answers nothing but "locked".')}
-      <div class="grid2">
-        <div class="field"><label>Port on this PC</label><input class="in mono" data-m="port" value="${esc(f.port)}"><div class="hint">Home Wi-Fi: ${(st.lan || []).map(x => `<span class="mono">${esc(x)}</span>`).join(', ') || 'no network found'}</div></div>
-        <div class="field"><label>Your own domain or IP (optional)</label><input class="in mono" data-m="host" value="${esc(f.host)}" placeholder="yourname.duckdns.org"><div class="hint">For when you're away from home.</div></div>
-        <div class="field"><label>Port the internet uses (optional)</label><input class="in mono" data-m="extPort" value="${esc(f.extPort)}" placeholder="same as above"><div class="hint">A router or VPN forwarded port that reaches this PC's port.</div></div>
+      <h2>How it connects</h2>
+      <div class="flow-steps">
+        <div><b>1</b><span>Pair once by scanning the QR. The code works once and expires in 10 minutes.</span></div>
+        <div><b>2</b><span>Each time, the phone tries every path below at the same time and keeps the first one that answers.</span></div>
+        <div><b>3</b><span>Every path is end-to-end encrypted and pinned to this PC's certificate. A VPN, Wi-Fi or tunnel in between can't read or fake anything.</span></div>
       </div>
-      ${callout('info', 'shield', 'Using your own domain and ports is safe here', 'The connection is TLS with the certificate pinned from the QR code, and every request needs that phone\'s own token. Anyone else who reaches the port gets nothing but "pair first". Windows may ask about the firewall the first time: allow it for the networks you use.')}
-      <div class="btns"><button class="btn" data-act="syncSave">${ic('check')}Save</button>${st.fingerprint ? `<span class="faint small mono" title="certificate fingerprint">${esc(st.fingerprint.slice(0, 16))}…</span>` : ''}</div>
+      ${vpnNotice(st.net, set)}
+      <div class="list">
+        ${(st.net?.lan || []).map(ip => `<div class="row static">${ic('drive')}<div class="grow"><div class="t">Home Wi-Fi</div><div class="s mono">${esc(ip)}:${esc(set.port || 47615)}</div></div><span class="chip ${st.running ? 'good' : ''}">${st.running ? 'listening' : 'off'}</span></div>`).join('') || `<div class="row static">${ic('drive')}<div class="grow"><div class="t">Home Wi-Fi</div><div class="s">No home network found on this PC.</div></div></div>`}
+        ${(st.net?.mesh || []).map(m => `<div class="row static">${ic('link')}<div class="grow"><div class="t">Mesh VPN <span class="faint small">${esc(m.name)}</span></div><div class="s mono">${esc(m.ip)}:${esc(set.port || 47615)}</div></div><span class="chip good">auto</span></div>`).join('')}
+        <div class="row static">${ic('cloud')}<div class="grow"><div class="t">Internet route <span class="faint small">works from anywhere, with or without VPNs</span></div><div class="s mono">${set.host ? esc(set.host) + ':' + esc(set.extPort || set.port) + ' → this PC :' + esc(set.localPort || set.port) : 'not set'}</div></div>
+          ${set.host ? `<button class="btn sm" data-act="routeTest">${ic('shield')}Test</button>` : ''}</div>
+      </div>
+      ${f.test ? callout(f.test.ok ? 'good' : 'warn', f.test.ok ? 'check' : 'alert', '', esc(f.test.why)) : ''}
+      ${sw('linkOn', st.running, 'Phone link on', 'Listens for paired phones while Bedrock is open and unlocked. Anyone else gets no answer at all.')}
+      <details class="adv" ${f.openAdv || !set.host ? '' : ''}><summary>Set up the internet route</summary>
+        <p class="small muted">Point a tunnel or port forward at this PC, then enter where it's reachable. ${st.net?.playit ? `You already have <b>playit.gg</b>: add a <b>TCP</b> tunnel to <span class="mono">127.0.0.1:${esc(set.localPort || set.port || 47615)}</span> and paste its address below. It hides your home IP and works with PIA on.` : 'Options: playit.gg (hides your home IP, works through VPNs), a router port forward, or a VPN with port forwarding.'}</p>
+        <div class="grid3">
+          <div class="field"><label>Address</label><input class="in mono" data-m="host" value="${esc(f.host)}" placeholder="name.tun.ply.gg"></div>
+          <div class="field"><label>Its port</label><input class="in mono" data-m="extPort" value="${esc(f.extPort)}" placeholder="43796"></div>
+          <div class="field"><label>Arrives on this PC at port</label><input class="in mono" data-m="localPort" value="${esc(f.localPort)}" placeholder="${esc(f.port)}"></div>
+        </div>
+        <div class="field" style="max-width:220px"><label>Home Wi-Fi port</label><input class="in mono" data-m="port" value="${esc(f.port)}"></div>
+        <div class="btns"><button class="btn" data-act="syncSave">${ic('check')}Save</button>${st.fingerprint ? `<span class="faint small mono" title="this PC's certificate fingerprint">${esc(st.fingerprint.slice(0, 16))}…</span>` : ''}</div>
+      </details>
       <h2>Get the iPhone app</h2>
       <p class="small muted">Install it with SideStore. In SideStore, open Sources → + and add the Bedrock source link, or download the .ipa from the GitHub release and open it in SideStore. Details are in the README.</p>
     </div>`;
@@ -415,10 +548,11 @@ VIEWS.phone = {
 };
 Object.assign(ACT, {
   pairNew: async () => { pairing = await call('pairStart'); S.sync = pairing.state; rerender(); },
-  pairCancel: () => { pairing = null; rerender(); },
+  pairCancel: () => { pairing = null; call('pairCancel'); rerender(); },
   syncOn: async () => { S.sync = await call('syncSettings', { enabled: true }); rerender(); },
   linkOn: async () => { S.sync = await call('syncSettings', { enabled: !S.sync?.running }); rerender(); },
-  syncSave: async () => { const f = F(); S.sync = await call('syncSettings', { port: +f.port || 47615, host: (f.host || '').trim(), extPort: +f.extPort || 0 }); notice('Saved', 'good'); rerender(); },
+  syncSave: async () => { const f = F(); S.sync = await call('syncSettings', { port: +f.port || 47615, host: (f.host || '').trim().replace(/^https?:\/\//, '').replace(/:\d+$/, ''), extPort: +f.extPort || 0, localPort: +f.localPort || 0 }); f.test = null; notice('Saved', 'good'); rerender(); },
+  routeTest: async () => { const f = F(); f.test = { ok: false, why: 'Testing…' }; rerender(); f.test = await call('routeTest'); rerender(); },
   devForget: async id => { if (!await confirmBox('Remove this phone?', 'It can\'t connect any more until you pair it again. Notes already on it stay there.', 'Remove', true)) return; S.sync = await call('deviceForget', { id }); rerender(); },
 });
 
@@ -431,7 +565,7 @@ VIEWS.keys.render = t => _keysRender(t).replace('<h2>Move your mouse here</h2>',
 VIEWS.settings = {
   title: 'Settings',
   render(t) {
-    const f = t.f; f.s ??= { ...S.settings }; const s = f.s; const b = S.bench; const sec = S.security || {}; const o = NS();
+    const f = t.f; f.s ??= { ...S.settings }; f.p ??= { ...PL() }; const s = f.s; const b = S.bench; const sec = S.security || {}; const o = NS();
     if (!f.temp) { f.temp = { items: [] }; call('tempList').then(r => { f.temp = r; if (tab() === t) rerender(); }); }
     const ok = (v, t2) => `<div class="kv"><span>${t2}</span><b style="color:${v ? 'var(--good)' : 'var(--text-3)'}">${v ? 'on' : 'off'}</b></div>`;
     const sel = (key, val, opts) => `<select class="in sm" data-m="${key}" style="width:auto;min-width:140px">${opts.map(([v, l]) => `<option value="${v}" ${String(val) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
@@ -469,7 +603,7 @@ VIEWS.settings = {
 
       <h2 id="s-Notes">Notes</h2>
       <div class="set-grid">
-        <span>Open notes in</span>${sel('n.mode', o.mode, [['edit', 'Edit'], ['split', 'Split (edit + preview)'], ['read', 'Reading view']])}
+        <span>Open notes in</span>${sel('n.mode', o.mode === 'edit' || o.mode === 'split' ? 'live' : o.mode, [['live', 'Live preview'], ['source', 'Source (plain Markdown)'], ['read', 'Reading view']])}
         <span>Font</span>${sel('n.font', o.font, [['sans', 'Sans (Inter)'], ['serif', 'Serif'], ['mono', 'Monospace']])}
         <span>Font size</span>${sel('n.fontSize', o.fontSize, [14, 15, 16, 17, 18, 20].map(x => [x, x + ' px']))}
         <span>Line spacing</span>${sel('n.lineHeight', o.lineHeight, [[1.45, 'Tight'], [1.65, 'Normal'], [1.85, 'Relaxed']])}
@@ -477,6 +611,11 @@ VIEWS.settings = {
         <span>Sort notes by</span>${sel('n.sort', o.sort, [['updated', 'Last edited'], ['created', 'Created'], ['title', 'Title']])}
         <span>Tab size</span>${sel('n.tabSize', o.tabSize, [[2, '2 spaces'], [4, '4 spaces']])}
         <span>New notes go in</span><input class="in sm" data-m="n.newFolder" value="${esc(o.newFolder || '')}" placeholder="the open note's folder">
+      </div>
+      <div class="card" style="margin:12px 0"><div class="lbl">Plugins</div>
+        <p class="small muted" style="margin-top:0">Built into Bedrock and switched on or off here. Bedrock never runs downloaded plugin code, so nothing can reach into your encrypted vault.</p>
+        ${PLUGINS.map(([k, l, d]) => sw('p.' + k, PL()[k], l, d)).join('')}
+        <div class="grid2"><div class="field"><label>Templates folder</label><input class="in sm" data-m="n.templateFolder" value="${esc(o.templateFolder || 'Templates')}"></div><div class="field"><label>Daily notes folder</label><input class="in sm" data-m="n.dailyFolder" value="${esc(o.dailyFolder || 'Daily')}"></div></div>
       </div>
       ${sw('n.spellcheck', o.spellcheck, 'Spell check')}${sw('n.autoPair', o.autoPair, 'Auto-close brackets and quotes')}${sw('n.wordCount', o.wordCount, 'Word count in the status bar')}${sw('n.confirmDelete', o.confirmDelete, 'Ask before deleting a note')}
       <div class="btns"><button class="btn" data-act="saveNoteSettings">${ic('check')}Save note settings</button><button class="btn ghost" data-act="importNotes">${ic('download')}Import notes</button><button class="btn ghost" data-act="exportAllNotes">${ic('upload')}Export all as Markdown</button></div>
@@ -508,6 +647,7 @@ VIEWS.settings = {
   },
   onInput(k) {
     const f = F();
+    if (k.startsWith('p.')) { const pk = k.slice(2); const cur = PL(); cur[pk] = !!getPath(f, k); saveNotesSettings({ plugins: cur }).then(() => rerender()); return; }
     if (k.startsWith('s.')) S.settings[k.slice(2)] = getPath(f, k);
     if (k === 's.autoLockMin') call('settingsSave', { settings: { autoLockMin: +f.s.autoLockMin } });
     if (k === 's.lockWithWindows' || k === 's.clearTempOnExit') call('settingsSave', { settings: { [k.slice(2)]: !!getPath(f, k) } });
@@ -552,5 +692,138 @@ async function boot() {
   send('ready');
   call('remotes').then(r => { S.remotes = r; renderStatus(); if (['home', 'clouds', 'new', 'game'].includes(tab().view)) rerender(); }).catch(() => { });
 }
+COMMANDS.push(["Open today's note", () => ACT.dailyNote(), 'clock'], ['Insert template', () => pickTemplate(liveEd), 'copy'], ['Toggle focus mode', () => { const p = PL(); p.focus = !p.focus; saveNotesSettings({ plugins: p }).then(() => rerender()); }, 'eye']);
 COMMANDS.push(['New note', () => ACT.newNote(), 'text'], ['Import notes (Notesnook, Notion, Obsidian…)', () => ACT.importNotes(), 'download'], ['Export all notes as Markdown', () => ACT.exportAllNotes(), 'upload'], ['Lock Bedrock', () => ACT.lockNow(), 'lock'], ['Pair a phone', () => { go('phone'); ACT.pairNew(); }, 'phone']);
 boot().catch(e => { document.body.innerHTML = `<pre style="padding:30px;color:#f66">${esc(e.stack || e)}</pre>`; });
+
+// ============================================================ right-click menus
+function showMenu(x, y, items) {
+  hideMenu();
+  const m = document.createElement('div'); m.className = 'ctx-menu'; m.id = 'ctx-menu';
+  m.innerHTML = items.map((it, i) => it === '-' ? '<div class="sep"></div>' : `<div class="mi ${it.danger ? 'danger' : ''} ${it.disabled ? 'off' : ''}" data-mi="${i}">${it.icon ? ic(it.icon) : '<span class="ic-sp"></span>'}<span class="grow">${esc(it.label)}</span>${it.hint ? `<span class="hint">${esc(it.hint)}</span>` : ''}</div>`).join('');
+  document.body.appendChild(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, innerWidth - r.width - 8) + 'px'; m.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+  m.addEventListener('mousedown', e => e.preventDefault());
+  m.addEventListener('click', e => { const el = e.target.closest('[data-mi]'); if (!el || el.classList.contains('off')) return; hideMenu(); Promise.resolve(items[+el.dataset.mi].run()).catch(fail); });
+  setTimeout(() => { document.addEventListener('mousedown', hideMenuOutside, true); });
+}
+function hideMenuOutside(e) { if (!e.target.closest('#ctx-menu')) hideMenu(); }
+function hideMenu() { document.getElementById('ctx-menu')?.remove(); document.removeEventListener('mousedown', hideMenuOutside, true); }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') hideMenu(); });
+window.addEventListener('blur', hideMenu);
+
+const editAll = async (list) => { for (let i = 0; i < list.length; i += 200) await call('notesSaveMany', { notes: list.slice(i, i + 200) }); S.notes = await call('notes'); renderSide(); if (tab().view === 'note') rerender(); };
+function askText(title, label, value, list) {
+  return new Promise(res => modal(`<h2>${esc(title)}</h2><div class="field"><label>${esc(label)}</label><input class="in" id="ask-in" value="${esc(value || '')}" ${list ? 'list="ask-list"' : ''}>${list ? `<datalist id="ask-list">${list.map(f => `<option value="${esc(f)}">`).join('')}</datalist>` : ''}</div><div class="btns" style="justify-content:flex-end"><button class="btn ghost" id="ask-no">Cancel</button><button class="btn primary" id="ask-ok">OK</button></div>`, r => {
+    const inp = r.querySelector('#ask-in'); inp.focus(); inp.select();
+    const ok = () => { const v = inp.value.trim(); r.innerHTML = ''; res(v); };
+    r.querySelector('#ask-ok').onclick = ok; inp.onkeydown = e => { if (e.key === 'Enter') ok(); };
+    r.querySelector('#ask-no').onclick = () => { r.innerHTML = ''; res(null); };
+  }));
+}
+const allFolders = () => [...new Set([...NS().folders, ...S.notes.map(x => x.folder).filter(Boolean)])].sort();
+
+function noteMenu(n) {
+  return [
+    { label: 'Open in new tab', icon: 'plus', run: () => { lastNote = n.id; go('note', n.id, { newTab: true }); } },
+    { label: 'Rename', icon: 'text', run: () => { openNote(n.id); setTimeout(() => { const t = $('#note-title'); t?.focus(); t?.select(); }, 60); } },
+    { label: 'Move to folder…', icon: 'files', run: async () => { const v = await askText('Move note', 'Folder (empty = top level)', n.folder, allFolders()); if (v === null) return; n.folder = v.replace(/^\/+|\/+$/g, ''); await persist(n); renderSide(); if (tab().arg === n.id) rerender(); } },
+    { label: n.pinned ? 'Unpin' : 'Pin to top', icon: 'tag', run: async () => { n.pinned = !n.pinned; await persist(n); renderSide(); } },
+    { label: 'Duplicate', icon: 'copy', run: async () => { const d = { ...n, id: newId(), title: noteTitle(n) + ' copy', created: undefined, updated: undefined, pinned: false }; S.notes.unshift(d); await persist(d); openNote(d.id); } },
+    { label: 'Copy link', icon: 'link', hint: '[[ ]]', run: () => copy('[[' + noteTitle(n) + ']]', 'Link copied') },
+    { label: 'Export as Markdown…', icon: 'upload', run: async () => { const d = await call('pickFolder', { title: 'Export the note into…' }); if (d) { await call('noteExport', { ids: [n.id], dir: d }); notice('Exported (that copy is not encrypted)', 'good'); } } },
+    '-',
+    { label: 'Delete', icon: 'trash', danger: true, run: async () => { if (NS().confirmDelete && !await confirmBox('Delete this note?', `"${esc(noteTitle(n))}" is removed here and from paired phones on their next sync.`, 'Delete', true)) return; await call('noteDelete', { id: n.id }); S.notes = S.notes.filter(x => x.id !== n.id); const ti = S.tabs.findIndex(t => t.view === 'note' && t.arg === n.id); if (ti >= 0) closeTab(ti); renderSide(); } },
+  ];
+}
+function folderMenu(path) {
+  const inside = S.notes.filter(n => (n.folder || '') === path || (n.folder || '').startsWith(path + '/'));
+  return [
+    { label: 'New note here', icon: 'plus', run: async () => { const n = { id: newId(), title: '', body: '', tags: [], folder: path }; S.notes.unshift(n); await persist(n); openNote(n.id, { focusTitle: true }); } },
+    { label: 'New subfolder', icon: 'files', run: async () => { const v = await askText('New subfolder', 'Name', ''); if (!v) return; await saveNotesSettings({ folders: [...new Set([...NS().folders, path + '/' + v.replace(/\//g, '-')])] }); S.tree.closed['n:' + path] = false; renderSide(); } },
+    { label: 'Rename folder…', icon: 'text', run: async () => {
+      const v = await askText('Rename folder', 'New path', path); if (!v || v === path) return;
+      const np = v.replace(/^\/+|\/+$/g, '');
+      inside.forEach(n => n.folder = np + (n.folder || '').slice(path.length));
+      await saveNotesSettings({ folders: NS().folders.map(f => f === path || f.startsWith(path + '/') ? np + f.slice(path.length) : f) });
+      await editAll(inside);
+    } },
+    '-',
+    { label: inside.length ? `Delete folder (move ${inside.length} notes up)` : 'Delete folder', icon: 'trash', danger: true, run: async () => {
+      const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      if (inside.length && !await confirmBox('Delete this folder?', `Its ${inside.length} note(s) move to ${parent ? '"' + esc(parent) + '"' : 'the top level'} - no note is deleted.`, 'Delete folder', true)) return;
+      inside.forEach(n => n.folder = parent + (parent && (n.folder || '').length > path.length ? '/' : '') + (n.folder || '').slice(path.length + 1));
+      await saveNotesSettings({ folders: NS().folders.filter(f => f !== path && !f.startsWith(path + '/')) });
+      await editAll(inside);
+    } },
+  ];
+}
+function tagMenu(tag) {
+  return [
+    { label: `Show notes with #${tag}`, icon: 'search', run: () => ACT.tagFilter(tag) },
+    { label: 'Rename tag…', icon: 'tag', run: async () => {
+      const v = (await askText('Rename tag', `#${tag} becomes`, tag))?.replace(/^#/, ''); if (!v || v === tag) return;
+      const re = new RegExp(`(^|\\s)#${tag.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')}(?![\\p{L}\\p{N}_\\-/])`, 'gu');
+      const hit = S.notes.filter(n => (n.tags || []).includes(tag) || re.test(n.body || ''));
+      hit.forEach(n => { n.tags = (n.tags || []).map(x => x === tag ? v : x); n.body = (n.body || '').replace(re, `$1#${v}`); });
+      await editAll(hit); notice(`Renamed in ${hit.length} note(s)`, 'good');
+    } },
+  ];
+}
+function editorMenu(isLive) {
+  const ed = isLive ? liveEd : null, ta = $('#note-ed');
+  const w = (a, b) => isLive ? ed.wrap(a, b) : (wrap(ta, a, b), ta.dispatchEvent(new Event('input')));
+  const ins = t => isLive ? ed.insert(t) : (ta.setRangeText(t, ta.selectionStart, ta.selectionEnd, 'end'), ta.dispatchEvent(new Event('input')));
+  const selText = () => isLive ? (s => s ? ed.text.slice(s.s, s.e) : '')(ed.sel()) : ta.value.slice(ta.selectionStart, ta.selectionEnd);
+  return [
+    { label: 'Cut', icon: 'copy', hint: 'Ctrl+X', disabled: !selText(), run: () => { call('copy', { text: selText() }); ins(''); } },
+    { label: 'Copy', icon: 'copy', hint: 'Ctrl+C', disabled: !selText(), run: () => call('copy', { text: selText() }) },
+    { label: 'Paste', icon: 'download', hint: 'Ctrl+V', run: async () => { const t = await call('clipGet'); if (t) ins(t.replace(/\r\n?/g, '\n')); } },
+    '-',
+    { label: 'Bold', icon: 'text', hint: 'Ctrl+B', run: () => w('**', '**') },
+    { label: 'Italic', icon: 'text', hint: 'Ctrl+I', run: () => w('*', '*') },
+    { label: 'Strikethrough', icon: 'text', hint: 'Ctrl+Shift+X', run: () => w('~~', '~~') },
+    { label: 'Highlight', icon: 'text', run: () => w('==', '==') },
+    { label: 'Code', icon: 'hash', run: () => w('`', '`') },
+    { label: 'Link', icon: 'link', hint: 'Ctrl+K', run: () => w('[', '](url)') },
+    '-',
+    ...(isLive ? [
+      { label: 'Toggle task', icon: 'check', hint: 'Ctrl+Enter', run: () => { const s = ed.sel(); if (s) ed.toggleTask(ed.pos(s.s).line); } },
+      { label: 'Heading', icon: 'text', run: () => ed.linePrefix('## ') },
+      { label: 'Quote', icon: 'text', run: () => ed.linePrefix('> ') },
+      { label: 'Callout', icon: 'info', run: () => ed.linePrefix('> [!note] ') },
+    ] : []),
+    { label: 'Insert table', icon: 'layers', run: () => ins('\n| Column | Column |\n| --- | --- |\n|  |  |\n') },
+    { label: "Insert today's date", icon: 'clock', run: () => ins(today()) },
+    ...(PL().templates ? [{ label: 'Insert template…', icon: 'copy', run: () => pickTemplate(isLive ? ed : { insert: ins, root: ta }) }] : []),
+  ];
+}
+function rockMenu(id) {
+  const e = S.index.find(x => x.id === id); if (!e) return [];
+  return [
+    { label: 'Open', icon: 'file', run: () => go('entry', id) },
+    { label: 'Open in new tab', icon: 'plus', run: () => go('entry', id, { newTab: true }) },
+    { label: 'Copy Rock ID', icon: 'hash', run: () => copy(id, 'Rock ID copied') },
+    ...(e.meta?.plainSha256 ? [{ label: 'Copy original SHA-256', icon: 'hash', run: () => copy(e.meta.plainSha256, 'Hash copied') }] : []),
+    '-',
+    { label: 'Forget (keep files)', icon: 'x', run: async () => { await call('entryForget', { id }); await refreshIndex(); } },
+  ];
+}
+document.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const t = e.target;
+  let items = null;
+  const note = t.closest('.t-item[data-act="note"], .t-hit[data-act="note"], .row[data-act="note"]');
+  const folder = t.closest('.t-folder[data-folder]');
+  const tag = t.closest('.t-tag');
+  const rock = t.closest('[data-act="entry"]');
+  if (note) items = noteMenu(noteById(note.dataset.arg));
+  else if (folder && S.sideMode === 'notes') items = folderMenu(folder.dataset.folder);
+  else if (tag) items = tagMenu(tag.dataset.arg);
+  else if (rock) items = rockMenu(rock.dataset.arg);
+  else if (t.closest('#note-live') && liveEd) items = editorMenu(true);
+  else if (t.closest('#note-ed')) items = editorMenu(false);
+  else if (t.closest('#tree') && S.sideMode === 'notes') items = [{ label: 'New note', icon: 'plus', run: () => ACT.newNote() }, { label: 'New folder', icon: 'files', run: () => ACT.newFolder() }, { label: 'Import notes…', icon: 'download', run: () => ACT.importNotes() }];
+  if (items?.length) showMenu(e.clientX, e.clientY, items);
+});

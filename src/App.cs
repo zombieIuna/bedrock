@@ -141,7 +141,15 @@ sealed partial class MainForm : Form {
     }
 
     async Task Init() {
-        var dbg = Environment.GetEnvironmentVariable("BEDROCK_DEBUG_PORT"); // testing only
+#if DEBUG
+        var dbg = Environment.GetEnvironmentVariable("BEDROCK_DEBUG_PORT"); // test builds only - Release builds have no debug switch
+#else
+        string dbg = null;
+#endif
+        if (dbg == null) {
+            Harden.ScrubEnvironment();
+            if (!GuardDebugPort()) { Close(); return; }
+        }
         var opts = new CoreWebView2EnvironmentOptions("--disable-features=msSmartScreenProtection,msWebOOUI --disable-background-networking" + (int.TryParse(dbg, out var port) ? $" --remote-debugging-port={port}" : ""));
         var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Store.Dir, "webview"), opts);
         var co = env.CreateCoreWebView2ControllerOptions();
@@ -170,6 +178,36 @@ sealed partial class MainForm : Form {
         core.Navigate("https://bedrock.app/index.html");
     }
 
+    /// false = quit. Runs before any page (or decrypted data) exists.
+    bool GuardDebugPort() {
+        var x = Harden.DebugExposure();
+        if (!x.Exposed) return true;
+        var fix = new TaskDialogButton("Protect Bedrock") { };
+        var once = new TaskDialogButton("Open anyway this time");
+        var quit = new TaskDialogButton("Quit");
+        var page = new TaskDialogPage {
+            Caption = "Bedrock", Icon = TaskDialogIcon.ShieldWarningYellowBar,
+            Heading = "A setting on this PC opens a debug port in apps like Bedrock",
+            Text = $"A Windows policy ({x.Hive}\\...\\WebView2\\AdditionalBrowserArguments) adds \"{x.Args}\" to every WebView2 app. While it's on, any program on this PC could connect to that port and read what Bedrock shows - including decrypted notes.\n\n"
+                 + "\"Protect Bedrock\" asks Windows for admin permission once and gives Bedrock its own entry, so the port stays closed for Bedrock. Other apps (like Seelen) are not changed.",
+            Buttons = { fix, once, quit }, DefaultButton = fix,
+        };
+        var r = TaskDialog.ShowDialog(this, page);
+        if (r == quit) return false;
+        if (r == once) return true;
+        Harden.WriteOverride(x.Hive);
+        var after = Harden.DebugExposure();
+        if (!after.Exposed) { MessageBox.Show(this, "Done - the debug port is closed for Bedrock.", "Bedrock", MessageBoxButtons.OK, MessageBoxIcon.Information); return true; }
+        var rm = new TaskDialogButton("Remove it for all apps");
+        var keep = new TaskDialogButton("Open anyway");
+        var page2 = new TaskDialogPage { Caption = "Bedrock", Icon = TaskDialogIcon.ShieldErrorRedBar, Heading = "Bedrock's own entry wasn't enough",
+            Text = "The global setting still applies. Remove it for every app? (Anything that relied on attaching a debugger to WebView2 apps, like a developer tool, would stop working.)", Buttons = { rm, keep, quit } };
+        var r2 = TaskDialog.ShowDialog(this, page2);
+        if (r2 == quit) return false;
+        if (r2 == rm) Harden.RemoveGlobal(after.Hive);
+        return true;
+    }
+
     static void Open(string uri) { if (uri.StartsWith("https://") || uri.StartsWith("http://")) Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); }
 
     void Post(JsonNode o) {
@@ -195,6 +233,7 @@ sealed partial class MainForm : Form {
                 case "close": Close(); return;
                 case "dropped": Reply(id, true, dropped); return;
                 case "copy": Clipboard.SetText((string)msg["text"]); Reply(id, true, null); return;
+                case "clipGet": Reply(id, true, Clipboard.ContainsText() ? Clipboard.GetText() : ""); return;
                 case "pickFiles": {
                     using var d = new OpenFileDialog { Multiselect = (bool?)msg["multi"] ?? true, Filter = (string)msg["filter"] ?? "All files|*.*", Title = (string)msg["title"] ?? "Pick files" };
                     Reply(id, true, d.ShowDialog(this) == DialogResult.OK ? new JsonArray(d.FileNames.Select(x => (JsonNode)x).ToArray()) : new JsonArray()); return;
@@ -315,12 +354,14 @@ sealed partial class MainForm : Form {
             // ---- phone link ----
             case "syncSettings": {
                 var sy = (JsonObject)Store.Settings["sync"];
-                foreach (var k in new[] { "enabled", "port", "host", "extPort" }) if (m[k] != null) sy[k] = m[k].DeepClone();
+                foreach (var k in new[] { "enabled", "port", "host", "extPort", "localPort" }) if (m[k] != null) sy[k] = m[k].DeepClone();
                 Store.SaveSettings();
                 if ((bool?)sy["enabled"] == true) Sync.Start(); else Sync.Stop();
                 return SyncState();
             }
             case "syncState": return SyncState();
+            case "routeTest": return Sync.TestRoute().GetAwaiter().GetResult();
+            case "pairCancel": Sync.CancelPairing(); return true;
             case "pairStart": {
                 var p = Sync.NewPairing();
                 Store.Settings["sync"]["enabled"] = true; Store.SaveSettings();
@@ -344,7 +385,8 @@ sealed partial class MainForm : Form {
     }
     static JsonObject SyncState() {
         var sy = (JsonObject)Store.Settings["sync"];
-        return new JsonObject { ["running"] = Sync.Running, ["settings"] = sy.DeepClone(), ["lan"] = new JsonArray(Sync.LanIps().Select(x => (JsonNode)x).ToArray()), ["devices"] = Sync.DeviceList(), ["fingerprint"] = Sync.Running ? Sync.Fingerprint : null };
+        return new JsonObject { ["running"] = Sync.Running, ["settings"] = sy.DeepClone(), ["lan"] = new JsonArray(Sync.LanIps().Select(x => (JsonNode)x).ToArray()), ["devices"] = Sync.DeviceList(), ["fingerprint"] = Sync.Running ? Sync.Fingerprint : null,
+            ["net"] = Sync.NetState(), ["routes"] = Sync.Routes() };
     }
 
     JsonNode InitData() {

@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -44,34 +45,120 @@ public static class Sync {
     }
     public static string Fingerprint => Convert.ToHexString(Cert().GetCertHash(HashAlgorithmName.SHA256)).ToLowerInvariant();
 
+    static readonly List<TcpListener> listeners = new();
+    static int active;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int n, DateTime since)> fails = new();
+
+    static JsonObject Cfg => (JsonObject)Store.Settings["sync"];
+    static int LocalRoutePort => (int?)Cfg["localPort"] is int lp && lp > 0 ? lp : Port;
+
     public static void Start() {
         Stop();
-        var s = (JsonObject)Store.Settings["sync"];
-        Port = (int?)s["port"] ?? 47615;
+        Port = (int?)Cfg["port"] ?? 47615;
         Cert();
-        var l = new TcpListener(IPAddress.Any, Port);
-        try { l.Start(); } catch (SocketException e) { throw new BedrockError($"Port {Port} is busy ({e.SocketErrorCode}). Pick another port."); }
-        listener = l; cts = new CancellationTokenSource(); var ct = cts.Token;
-        _ = Task.Run(async () => {
-            while (!ct.IsCancellationRequested) {
-                TcpClient c;
-                try { c = await l.AcceptTcpClientAsync(ct); } catch { break; }
-                _ = Task.Run(() => Serve(c));
-            }
-        });
+        cts = new CancellationTokenSource(); var ct = cts.Token;
+        // one listener for home/mesh networks, and one more if an internet route (tunnel / forwarded port) lands on another port
+        foreach (var port in new[] { Port, LocalRoutePort }.Distinct()) {
+            var l = new TcpListener(IPAddress.Any, port);
+            try { l.Start(); } catch (SocketException e) { Stop(); throw new BedrockError($"Port {port} is busy ({e.SocketErrorCode}). Pick another port."); }
+            listeners.Add(l);
+            _ = Task.Run(async () => {
+                while (!ct.IsCancellationRequested) {
+                    TcpClient c;
+                    try { c = await l.AcceptTcpClientAsync(ct); } catch { break; }
+                    if (Interlocked.Increment(ref active) > 48 || Banned(c)) { Interlocked.Decrement(ref active); c.Dispose(); continue; }
+                    _ = Task.Run(async () => { try { await Serve(c); } finally { Interlocked.Decrement(ref active); } });
+                }
+            });
+        }
+        listener = listeners[0];
     }
-    public static void Stop() { try { cts?.Cancel(); listener?.Stop(); } catch { } listener = null; cert = null; }
+    public static void Stop() { try { cts?.Cancel(); foreach (var l in listeners) l.Stop(); } catch { } listeners.Clear(); listener = null; cert = null; }
+
+    static string Ip(TcpClient c) { try { return ((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString(); } catch { return "?"; } }
+    // an internet-facing port sees scanners: failed requests are slowed down, and an address with many failures is
+    // shut out for 15 minutes (not loopback: a tunnel like playit delivers every visitor from 127.0.0.1)
+    static bool Banned(TcpClient c) {
+        var ip = Ip(c);
+        if (ip is "127.0.0.1" or "::1") return false;
+        return fails.TryGetValue(ip, out var f) && f.n >= 30 && DateTime.UtcNow - f.since < TimeSpan.FromMinutes(15);
+    }
+    static void Fail(string ip) {
+        fails.AddOrUpdate(ip, _ => (1, DateTime.UtcNow), (_, f) => DateTime.UtcNow - f.since > TimeSpan.FromMinutes(15) ? (1, DateTime.UtcNow) : (f.n + 1, f.since));
+    }
+
+    static bool Private(byte[] b) => b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168);
+    static bool Mesh(byte[] b) => b[0] == 100 && b[1] >= 64 && b[1] < 128; // Tailscale / CGNAT range used by mesh VPNs
+    static readonly string[] VpnWords = { "vpn", "wireguard", "wintun", "tap-windows", "openvpn", "pia ", "private internet", "nordlynx", "mullvad", "proton", "expressvpn", "surfshark", "windscribe", "warp", "anyconnect", "globalprotect", "fortinet", "hotspot shield", "ipvanish", "cyberghost" };
+    static readonly string[] MeshWords = { "tailscale", "zerotier", "netbird", "hamachi", "nebula" };
 
     public static List<string> LanIps() {
         var o = new List<string>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces()) {
             if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+            var d = (ni.Name + " " + ni.Description).ToLowerInvariant();
+            if (VpnWords.Any(d.Contains) || MeshWords.Any(d.Contains) || d.Contains("hyper-v") || d.Contains("virtualbox") || d.Contains("vmware")) continue;
             var ip = ni.GetIPProperties();
             if (!ip.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork)) continue;
             foreach (var u in ip.UnicastAddresses)
-                if (u.Address.AddressFamily == AddressFamily.InterNetwork) { var b = u.Address.GetAddressBytes(); if (b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168)) o.Add(u.Address.ToString()); }
+                if (u.Address.AddressFamily == AddressFamily.InterNetwork && Private(u.Address.GetAddressBytes())) o.Add(u.Address.ToString());
         }
         return o.Distinct().ToList();
+    }
+
+    /// what's in the way: VPNs on this PC, mesh networks, and whether PIA still lets the home network in
+    public static JsonObject NetState() {
+        var vpns = new JsonArray(); var mesh = new JsonArray();
+        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces()) {
+            if (ni.OperationalStatus != OperationalStatus.Up) continue;
+            var d = (ni.Name + " " + ni.Description).ToLowerInvariant();
+            var v4 = ni.GetIPProperties().UnicastAddresses.Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork).Select(u => u.Address).ToList();
+            if (MeshWords.Any(d.Contains) || v4.Any(a => Mesh(a.GetAddressBytes()))) {
+                foreach (var a in v4.Where(a => Mesh(a.GetAddressBytes()) || MeshWords.Any(d.Contains))) mesh.Add(new JsonObject { ["name"] = ni.Description, ["ip"] = a.ToString() });
+            } else if (VpnWords.Any(d.Contains) || ni.NetworkInterfaceType is NetworkInterfaceType.Ppp) {
+                vpns.Add(new JsonObject { ["name"] = d.Contains("pia") || d.Contains("private internet") ? "Private Internet Access" : ni.Description });
+            }
+        }
+        var seen = new HashSet<string>(); var uniq = new JsonArray();
+        foreach (var v in vpns) if (seen.Add((string)v["name"])) uniq.Add(v.DeepClone());
+        vpns = uniq;
+        var o = new JsonObject { ["vpns"] = vpns, ["mesh"] = mesh, ["lan"] = new JsonArray(LanIps().Select(x => (JsonNode)x).ToArray()) };
+        var pia = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Private Internet Access", "piactl.exe");
+        if (File.Exists(pia)) {
+            string Get(string k) { try { var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pia, "get " + k) { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true }); var r = p.StandardOutput.ReadToEnd().Trim(); p.WaitForExit(3000); return r; } catch { return null; } }
+            o["pia"] = new JsonObject { ["state"] = Get("connectionstate"), ["allowLan"] = Get("allowlan") == "true", ["portForward"] = Get("portforward") };
+        }
+        o["playit"] = Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "playit_gg"));
+        return o;
+    }
+
+    /// every address a phone could use, best first; sent in the QR and refreshed on every sync
+    public static JsonArray Routes() {
+        var r = new JsonArray();
+        foreach (var ip in LanIps()) r.Add(new JsonObject { ["a"] = ip, ["p"] = Port, ["k"] = "home" });
+        foreach (var m in (JsonArray)NetState()["mesh"]) r.Add(new JsonObject { ["a"] = (string)m["ip"], ["p"] = Port, ["k"] = "mesh" });
+        var ext = ((string)Cfg["host"] ?? "").Trim();
+        if (ext.Length > 0) r.Add(new JsonObject { ["a"] = ext, ["p"] = (int?)Cfg["extPort"] is int ep && ep > 0 ? ep : Port, ["k"] = "internet" });
+        return r;
+    }
+
+    /// checks from this PC that the internet route really lands on Bedrock (TLS + the pinned certificate)
+    public static async Task<JsonObject> TestRoute() {
+        var ext = ((string)Cfg["host"] ?? "").Trim();
+        if (ext.Length == 0) return new JsonObject { ["ok"] = false, ["why"] = "No internet route set." };
+        int port = (int?)Cfg["extPort"] is int ep && ep > 0 ? ep : Port;
+        try {
+            using var tcp = new TcpClient();
+            using var cto = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await tcp.ConnectAsync(ext, port, cto.Token);
+            using var ssl = new SslStream(tcp.GetStream(), false, (_, c, _, _) => c != null && Convert.ToHexString(SHA256.HashData(c.GetRawCertData())).ToLowerInvariant() == Fingerprint);
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "bedrock" }, cto.Token);
+            return new JsonObject { ["ok"] = true, ["why"] = $"{ext}:{port} reaches this Bedrock (certificate matches)." };
+        } catch (AuthenticationException) {
+            return new JsonObject { ["ok"] = false, ["why"] = $"{ext}:{port} answers, but it isn't this Bedrock (wrong certificate). Check where the tunnel/forward points." };
+        } catch (Exception e) {
+            return new JsonObject { ["ok"] = false, ["why"] = $"Couldn't reach {ext}:{port} from this PC ({e.GetType().Name}). Some VPN port-forwards can't be reached from the same PC - test with the phone on mobile data." };
+        }
     }
 
     /// a fresh one-time pairing code + the QR payload
@@ -79,15 +166,12 @@ public static class Sync {
         if (!Running) Start();
         pairCode = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         pairUntil = DateTime.UtcNow.AddMinutes(10); pairFails = 0;
-        var s = (JsonObject)Store.Settings["sync"];
-        var hosts = new JsonArray();
-        foreach (var ip in LanIps()) hosts.Add(new JsonObject { ["a"] = ip, ["p"] = Port });
-        var ext = ((string)s["host"] ?? "").Trim();
-        if (ext.Length > 0) hosts.Add(new JsonObject { ["a"] = ext, ["p"] = (int?)s["extPort"] is int ep && ep > 0 ? ep : Port });
-        var payload = new JsonObject { ["v"] = 1, ["n"] = Environment.MachineName, ["h"] = hosts, ["fp"] = Fingerprint, ["c"] = pairCode };
+        var hosts = Routes();
+        var payload = new JsonObject { ["v"] = 1, ["n"] = Environment.MachineName, ["h"] = new JsonArray(hosts.Select(h => (JsonNode)new JsonObject { ["a"] = (string)h["a"], ["p"] = (int)h["p"] }).ToArray()), ["fp"] = Fingerprint, ["c"] = pairCode };
         var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToJsonString())).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        return new JsonObject { ["link"] = "bedrock://pair?d=" + b64, ["hosts"] = hosts.DeepClone(), ["fingerprint"] = Fingerprint, ["until"] = pairUntil.ToLocalTime().ToString("t") };
+        return new JsonObject { ["link"] = "bedrock://pair?d=" + b64, ["hosts"] = hosts, ["fingerprint"] = Fingerprint, ["until"] = pairUntil.ToLocalTime().ToString("t") };
     }
+    public static void CancelPairing() { pairCode = null; }
 
     static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 
@@ -99,7 +183,9 @@ public static class Sync {
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = Cert(), EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13 });
                 var (method, path, headers, body) = await ReadRequest(ssl);
                 if (method == null) return;
-                var (code, json) = Route(method, path, headers, body, ((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString());
+                var ip = Ip(c);
+                var (code, json) = Route(method, path, headers, body, ip);
+                if (code is 401 or 403 or 404) { Fail(ip); await Task.Delay(700); } // slow down anyone guessing
                 await Send(ssl, code, json);
             } catch (Exception e) { if (e is not IOException) Store.Log("phone link: " + e.Message); }
         }
@@ -119,7 +205,7 @@ public static class Sync {
         var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var l in head.Skip(1)) { int i = l.IndexOf(':'); if (i > 0) h[l[..i].Trim()] = l[(i + 1)..].Trim(); }
         int len = h.TryGetValue("Content-Length", out var cl) && int.TryParse(cl, out var x) ? x : 0;
-        if (len > 16 << 20) return (null, null, null, null);
+        if (len > 8 << 20) return (null, null, null, null);
         var body = new byte[len]; int have = Math.Min(len, all.Length - headEnd - 4);
         Array.Copy(all, headEnd + 4, body, 0, have);
         while (have < len) { int n = await s.ReadAsync(body.AsMemory(have)); if (n <= 0) break; have += n; }
@@ -136,11 +222,12 @@ public static class Sync {
     static (int, JsonNode) Route(string method, string path, Dictionary<string, string> h, byte[] body, string from) {
         var p = path.Split('?')[0];
         var q = System.Web.HttpUtility.ParseQueryString(path.Contains('?') ? path[(path.IndexOf('?') + 1)..] : "");
-        if (p == "/api/hello") return (200, new JsonObject { ["app"] = "bedrock", ["v"] = 1, ["locked"] = !Vault.Unlocked });
-        if (!Vault.Unlocked || !Store.Loaded) return (423, new JsonObject { ["error"] = "Bedrock on your PC is locked." });
+        // nothing answers anonymous visitors: no "hello", and pairing exists only while a QR code is on screen
+        bool hasAuth = h.ContainsKey("Authorization");
+        if (!Vault.Unlocked || !Store.Loaded) return hasAuth ? (423, (JsonNode)new JsonObject { ["error"] = "Bedrock on your PC is locked." }) : (404, (JsonNode)null);
         if (p == "/api/pair" && method == "POST") {
-            var m = JsonNode.Parse(body) as JsonObject;
-            if (pairCode == null || DateTime.UtcNow > pairUntil) return (410, new JsonObject { ["error"] = "This QR code expired. Show a new one on the PC." });
+            if (pairCode == null || DateTime.UtcNow > pairUntil) return (404, null);
+            JsonObject m; try { m = JsonNode.Parse(body) as JsonObject; } catch { return (404, null); }
             var code = (string)m?["code"] ?? "";
             if (code.Length != pairCode.Length || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(code), Encoding.ASCII.GetBytes(pairCode))) {
                 if (++pairFails >= 5) pairCode = null;
@@ -156,7 +243,7 @@ public static class Sync {
         // everything else needs a paired device
         var auth = h.TryGetValue("Authorization", out var a) && a.StartsWith("Bearer ") ? a[7..] : "";
         var d = auth.Length > 0 ? Store.Devices.FirstOrDefault(x => CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes((string)x["hash"]), Encoding.ASCII.GetBytes(Hash(auth)))) : null;
-        if (d == null) return (401, new JsonObject { ["error"] = "This phone isn't paired (or was removed). Pair it again." });
+        if (d == null) return hasAuth ? (401, (JsonNode)new JsonObject { ["error"] = "This phone isn't paired with this PC any more. Pair it again." }) : (404, (JsonNode)null);
         var seenWas = (string)d["lastSeen"];
         d["lastSeen"] = DateTime.Now.ToString("s");
         if (seenWas == null || (DateTime.Now - DateTime.Parse(seenWas)).TotalMinutes > 5) Store.SaveDevices();
@@ -164,7 +251,12 @@ public static class Sync {
 
         switch (p) {
             case "/api/status":
-                return (200, new JsonObject { ["pc"] = Environment.MachineName, ["rocks"] = Store.Index.Count, ["notes"] = Store.Notes.Values.Count(n => (bool?)n["deleted"] != true), ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+                return (200, new JsonObject { ["pc"] = Environment.MachineName, ["rocks"] = Store.Index.Count, ["notes"] = Store.Notes.Values.Count(n => (bool?)n["deleted"] != true), ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    ["routes"] = new JsonArray(Routes().Select(r => (JsonNode)new JsonObject { ["a"] = (string)r["a"], ["p"] = (int)r["p"] }).ToArray()) });
+            case "/api/unpair" when method == "POST": // the phone removes itself: nothing left behind on the PC
+                Store.Devices.Remove(d); Store.SaveDevices();
+                Event?.Invoke(new JsonObject { ["type"] = "unpaired", ["device"] = (string)d["name"] });
+                return (200, new JsonObject { ["ok"] = true });
             case "/api/index":
                 return (200, new JsonArray(Store.Index.Select(e => (JsonNode)PhoneEntry(e)).ToArray()));
             case "/api/notes" when method == "GET": {
@@ -187,7 +279,7 @@ public static class Sync {
                 return (200, new JsonObject { ["saved"] = saved, ["kept"] = kept });
             }
         }
-        return (404, new JsonObject { ["error"] = "Not found." });
+        return (404, null);
     }
 
     static string Trim(string s, int n) => s == null ? null : s.Length > n ? s[..n] : s;
