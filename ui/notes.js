@@ -183,7 +183,7 @@ function pickTemplate(ed) {
   if (!ts.length) return notice(`No templates yet - put notes in a "${NS().templateFolder || 'Templates'}" folder.`);
   const n = noteById(tab().arg);
   modal(`<h2>Insert template</h2><div class="list">${ts.map(x => `<div class="row" data-tpl="${x.id}">${ic('copy')}<span class="grow t">${esc(noteTitle(x))}</span></div>`).join('')}</div>`, root => {
-    root.querySelector('.list').addEventListener('click', e => { const r = e.target.closest('[data-tpl]'); if (!r) return; root.innerHTML = ''; const tpl = noteById(r.dataset.tpl); const txt = fillTemplate(tpl.body, noteTitle(n)); if (ed?.insert) { ed.root.focus(); ed.insert(txt); } });
+    root.querySelector('.list').addEventListener('click', e => { const r = e.target.closest('[data-tpl]'); if (!r) return; root.innerHTML = ''; const tpl = noteById(r.dataset.tpl); const txt = fillTemplate(tpl.body, noteTitle(n)); ed?.insert?.(txt); });
   });
 }
 function openNoteByTitle(title) { const n = S.notes.find(x => noteTitle(x).toLowerCase() === title.toLowerCase()); if (n) openNote(n.id); else ACT.newNoteTitled(title); }
@@ -230,7 +230,7 @@ VIEWS.note = {
         <span class="np link" data-act="pinNote">${n.pinned ? 'Unpin' : 'Pin'}</span>
       </div>
       <div class="note-body mode-${mode}">
-        ${mode === 'live' ? `<div id="note-live" class="lp md-live" spellcheck="${o.spellcheck}" data-ph="Start writing… try # heading, - [ ] task, / for commands"></div>` : ''}
+        ${mode === 'live' ? `<div id="note-live" class="cm-host"></div>` : ''}
         ${mode === 'source' ? `<textarea id="note-ed" class="note-ed" spellcheck="${o.spellcheck}" placeholder="Start writing…">${esc(n.body || '')}</textarea>` : ''}
         ${mode === 'read' ? `<div class="md" id="note-md">${mdHtml(n.body) || '<p class="faint">Empty note.</p>'}</div>` : ''}
       </div>
@@ -244,12 +244,11 @@ VIEWS.note = {
     const refreshOutline = debounce(() => { const old = $('.note-outline'); const h = pl.outline ? outlineHtml(n) : ''; if (old) old.outerHTML = h || '<aside class="note-outline" style="display:none"></aside>'; else if (h) $('.note-wrap')?.insertAdjacentHTML('afterbegin', h); }, 400);
     if (live) {
       liveEd = new LiveEditor(live, n.body || '', {
-        plugins: pl, autoPair: o.autoPair, tabSize: o.tabSize,
-        onChange: txt => { n.body = txt; queueSave(n); wordCount(n); refreshOutline(); live.classList.toggle('empty', !txt); },
+        plugins: pl, autoPair: o.autoPair, tabSize: o.tabSize, spellcheck: o.spellcheck, placeholder: 'Start writing… # heading, - [ ] task, / for commands',
+        onChange: txt => { n.body = txt; queueSave(n); wordCount(n); refreshOutline(); },
         onLink: openNoteByTitle, onTag: tg => { ACT.side('notes'); ACT.tagFilter(tg); }, onUrl: u => /^https?:/.test(u) && call('openUrl', { url: u }),
         slashItems, noteItems, tagItems,
       });
-      live.classList.toggle('empty', !n.body);
       live.addEventListener('keydown', e => {
         if (e.ctrlKey && e.key.toLowerCase() === 'e') { e.preventDefault(); ACT.noteMode('read'); }
         else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); persist(n).catch(fail); }
@@ -259,7 +258,7 @@ VIEWS.note = {
     const grow = () => { if (ed) { ed.style.height = 'auto'; ed.style.height = ed.scrollHeight + 'px'; } };
     grow();
     ti.addEventListener('input', () => { n.title = ti.value; queueSave(n); renderTabs(); renderSide(); });
-    ti.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); if (liveEd) { live.focus(); liveEd.place(0); } else ed?.focus(); } });
+    ti.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); if (liveEd) liveEd.place(0); else ed?.focus(); } });
     ed?.addEventListener('input', () => { n.body = ed.value; grow(); queueSave(n); wordCount(n); refreshOutline(); });
     ed?.addEventListener('keydown', e => editorKey(e, ed, n));
     ed?.addEventListener('paste', e => {
@@ -278,7 +277,7 @@ VIEWS.note = {
 };
 ACT.jumpLine = l => {
   l = +l;
-  if (liveEd) { liveEd.root.focus(); liveEd.place(liveEd.glob(Math.min(l, liveEd.lines.length - 1), 0)); liveEd.lineEl(l)?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+  if (liveEd) liveEd.place(liveEd.glob(Math.min(l, liveEd.lines.length - 1), 0));
   else { const ed = $('#note-ed'); if (ed) { const pos = (ed.value.split('\n').slice(0, l).join('\n').length) + (l ? 1 : 0); ed.focus(); ed.setSelectionRange(pos, pos); } }
 };
 function wordCount(n) {
@@ -335,7 +334,7 @@ function editorKey(e, ed, n) {
   if (o.autoPair && Object.values(PAIRS).includes(e.key) && ed.value[ed.selectionStart] === e.key && ed.selectionStart === ed.selectionEnd) { e.preventDefault(); ed.selectionStart = ed.selectionEnd = ed.selectionStart + 1; }
 }
 Object.assign(ACT, {
-  noteMode: m => { tab().f.mode = m; rerender(); if (m === 'source') setTimeout(() => $('#note-ed')?.focus()); if (m === 'live') setTimeout(() => { $('#note-live')?.focus(); liveEd?.place(liveEd.text.length); }); },
+  noteMode: m => { tab().f.mode = m; rerender(); if (m === 'source') setTimeout(() => $('#note-ed')?.focus()); if (m === 'live') setTimeout(() => liveEd?.place(liveEd.text.length)); },
   rmTag: t => { const n = noteById(tab().arg); n.tags = (n.tags || []).filter(x => x !== t); queueSave(n); rerender(); },
   pinNote: () => { const n = noteById(tab().arg); n.pinned = !n.pinned; queueSave(n); rerender(); renderSide(); },
   noteMenu: () => {

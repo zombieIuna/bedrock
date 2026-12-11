@@ -10,3 +10,4 @@ ios/build/
 ios/sim/
 ios/Payload/
 *.ipa
+tools/cm/node_modules/
