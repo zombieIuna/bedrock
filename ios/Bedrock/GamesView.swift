@@ -157,6 +157,26 @@ struct SessionDetail: View {
             } header: { Text("Hashes") } footer: {
                 Text("The video stays on \(s.pc ?? "the PC"). Anyone with a copy can check it against the video hash.")
             }
+            if let p = s.ping {
+                Section {
+                    if let a = p.avg { LabeledContent("Average", value: "\(Int(a)) ms") }
+                    if let v = p.p95 { LabeledContent("Typical worst (95%)", value: "\(Int(v)) ms") }
+                    if let lo = p.min, let hi = p.max { LabeledContent("Best / worst", value: "\(Int(lo)) / \(Int(hi)) ms") }
+                    LabeledContent("Lost", value: String(format: "%.1f%%", p.loss ?? 0))
+                    let spikes = p.spikes ?? []
+                    if spikes.isEmpty { Text("No spikes.").foregroundStyle(Theme.good) }
+                    ForEach(Array(spikes.enumerated()), id: \.offset) { _, k in
+                        HStack {
+                            Text(timecode(k.t ?? 0)).font(.caption.monospaced()).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                            Text(k.lost == true ? "lost" : "\(Int(k.ms ?? 0)) ms").foregroundStyle(k.lost == true ? Theme.bad : Theme.warn)
+                            Spacer()
+                            if (k.len ?? 2) > 2 { Text("\(Int(k.len ?? 0)) s").font(.caption).foregroundStyle(.tertiary) }
+                        }
+                    }
+                } header: { Text("Connection") } footer: {
+                    Text(p.target == "Roblox game server" ? "Measured every 2 s to the Roblox game server." : "Measured every 2 s to the internet (1.1.1.1).")
+                }
+            }
             if let it = s.integrity {
                 let apps = (it.snapshot ?? []).filter { $0.windows != true }
                 Section {

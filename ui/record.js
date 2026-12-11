@@ -116,7 +116,7 @@ VIEWS.record = {
         <div class="ses-grid">${list.map(s => `<div class="ses" data-act="session" data-arg="${s.id}">
           <div class="ses-thumb">${s.thumb ? `<img src="${media(s.thumb)}" alt="" loading="lazy">` : ''}<span class="ses-dur">${dur(s.duration)}</span>${s.mode === 'prerecord' ? `<span class="ses-badge">${ic('shield')}Verified</span>` : ''}</div>
           <div class="ses-t">${esc(s.title || MODE[s.mode] || 'Recording')}</div>
-          <div class="ses-s">${esc(new Date(s.started || s.created).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))} · ${fmt(s.size)}</div></div>`).join('')}</div></div>`).join('')
+          <div class="ses-s">${esc(new Date(s.started || s.created).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))} · ${fmt(s.size)}${s.ping?.avg != null ? ` · ${s.ping.avg} ms` : ''}</div></div>`).join('')}</div></div>`).join('')
         : `<p class="muted">Nothing recorded yet. Press ${hk('hkRecord')} in a game, or turn on the replay buffer and press ${hk('hkClip')} after something good happens.</p>`}
       ${peerSection(t)}
       <h2>Recording settings</h2>
@@ -138,7 +138,7 @@ VIEWS.record = {
 
 async function recSettings(patch) { S.rec = await call('recSettings', { settings: patch }); renderStatus(); rerender(); }
 Object.assign(ACT, {
-  setPlace: async () => { const f = F(); const id = (f.placeId || '').trim(); if (!/^\d+$/.test(id)) throw new Error('A place id is a number, like 1234567890 (it's in the game's web address).'); notice('Looking it up on Roblox…'); f.game = await call('robloxPlace', { placeId: id }); rerender(); },
+  setPlace: async () => { const f = F(); const id = (f.placeId || '').trim(); if (!/^\d+$/.test(id)) throw new Error('A place id is a number, like 1234567890 (it is in the web address of the game page).'); notice('Looking it up on Roblox…'); f.game = await call('robloxPlace', { placeId: id }); rerender(); },
   autoGame: () => { F().game = null; F().placeId = ''; rerender(); },
   recDetails: () => { F().details = 'details'; rerender(); },
   recPre: () => { F().details = 'pre'; rerender(); },
@@ -168,6 +168,30 @@ ACT.set = (k, el) => {
   return _setAct(k, el);
 };
 
+// ping during the recording: numbers, a small graph and the spikes (times are from the start of the video)
+function pingBlock(p) {
+  if (!p) return '';
+  const tone = v => v == null ? '' : v < 60 ? 'good' : v < 120 ? 'warn' : 'bad';
+  const stat = (label, v, unit = ' ms', t = tone(v)) => `<div class="ping-stat"><span>${label}</span><b class="${t}">${v ?? '–'}${v != null ? unit : ''}</b></div>`;
+  let graph = '';
+  const ser = p.series || [];
+  if (ser.length > 1) {
+    const ok = ser.filter(v => v >= 0), hi = Math.max(60, ...ok) * 1.1, W = 600, H = 90, x = i => (i / (ser.length - 1) * W).toFixed(1), y = v => (H - v / hi * H).toFixed(1);
+    let d = '', pen = false;
+    ser.forEach((v, i) => { if (v < 0) { pen = false; return; } d += (pen ? 'L' : 'M') + x(i) + ' ' + y(v) + ' '; pen = true; });
+    const lost = ser.map((v, i) => v < 0 ? `<rect x="${x(i) - 2}" y="0" width="4" height="${H}" class="lost"/>` : '').join('');
+    const avgY = p.avg != null ? `<line x1="0" x2="${W}" y1="${y(p.avg)}" y2="${y(p.avg)}" class="avg"/>` : '';
+    const dots = (p.spikes || []).filter(k => !k.lost).map(k => { const i = Math.min(ser.length - 1, Math.round(k.t / (p.seriesEvery || 2))); return `<circle cx="${x(i)}" cy="${y(Math.min(k.ms, hi))}" r="3.5" class="spike"/>`; }).join('');
+    graph = `<svg class="ping-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${lost}${avgY}<path d="${d}"/>${dots}</svg>`;
+  }
+  const sp = p.spikes || [];
+  return `<h2>Connection</h2>
+    <p class="small muted">Measured every ${p.every || 2} s to the ${esc(p.target === 'Roblox game server' ? 'Roblox game server you were on' : 'internet (1.1.1.1)')}.</p>
+    <div class="ping-stats">${stat('Average', p.avg)}${stat('Typical worst (95%)', p.p95)}${stat('Best', p.min)}${stat('Worst', p.max)}${stat('Lost', p.loss, '%', p.loss > 2 ? 'bad' : p.loss > 0 ? 'warn' : 'good')}${stat('Spikes', sp.length, '', sp.length > 5 ? 'warn' : 'good')}</div>
+    ${graph}
+    ${sp.length ? `<div class="ping-spikes">${sp.map(k => `<span class="chip ${k.lost ? 'bad' : 'warn'}">${dur(k.t)} · ${k.lost ? 'lost' : k.ms + ' ms'}${k.len > 2 ? ` · ${k.len} s` : ''}</span>`).join('')}</div>` : '<p class="small" style="color:var(--good)">No spikes.</p>'}`;
+}
+
 VIEWS.session = {
   title: t => { const s = S.sessions.find(x => x.id === t.arg) || (S.peerSes || []).find(x => 'peer:' + x.peer + ':' + x.id === t.arg); return s ? (s.title || MODE[s.mode] || 'Recording') : 'Session'; },
   render(t) {
@@ -195,6 +219,7 @@ VIEWS.session = {
       ${remote ? '' : `
       <div class="field"><label>Description</label><textarea class="in" data-m="desc" placeholder="What happened, rules, anything a viewer should know">${esc(f.desc)}</textarea></div>
       <div class="btns"><button class="btn" data-act="sesSave">${ic('check')}Save</button><button class="btn ghost" data-act="reveal" data-arg="${esc(s.file)}">${ic('folderopen')}Show in folder</button><button class="btn ghost" data-act="sesLock">${ic('lock')}Lock into a rock…</button><button class="btn ghost" data-act="copy" data-copy="${esc(JSON.stringify({ bedrock: 'session/1', game: g.name, placeId: g.placeId, mode: s.mode, started: s.started, ended: s.ended, videoSha256: s.sha256, infoSha256: s.metaSha256, appsSha256: it?.snapshotSha256, player: s.username || (s.usernameSha256 ? 'sha256:' + s.usernameSha256 : undefined) }, null, 2))}" data-what="Proof copied">${ic('copy')}Copy proof</button><button class="btn danger" data-act="sesDel">${ic('trash')}Delete</button></div>`}
+      ${pingBlock(s.ping)}
       ${it ? `<h2>Verified session</h2>
         <p class="small muted">These lists are exactly what the panel showed on screen at the start of the video. Apps hash ${hashEl(it.snapshotSha256)}</p>
         <div class="grid2">

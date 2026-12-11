@@ -65,6 +65,8 @@ struct Rock: Codable, Identifiable, Hashable {
 struct SessionGame: Codable, Hashable { var platform: String?; var name: String?; var fullName: String?; var placeId: Int64?; var universeId: Int64?; var creator: String?; var placeIdSha256: String?; var version: String? }
 struct ProcInfo: Codable, Hashable { var name: String?; var publisher: String?; var signed: Bool?; var windows: Bool? }
 struct ProcEvent: Codable, Hashable { var t: Double?; var event: String?; var name: String?; var publisher: String? }
+struct PingSpike: Codable, Hashable { var t: Double?; var ms: Double?; var len: Double?; var lost: Bool? }
+struct PingInfo: Codable, Hashable { var target: String?; var avg: Double?; var min: Double?; var max: Double?; var p95: Double?; var loss: Double?; var spikes: [PingSpike]? }
 struct Integrity: Codable, Hashable { var snapshotSha256: String?; var snapshot: [ProcInfo]?; var events: [ProcEvent]? }
 struct GameSession: Codable, Identifiable, Hashable {
     var id: String
@@ -86,6 +88,7 @@ struct GameSession: Codable, Identifiable, Hashable {
     var fps: Int?
     var file: String?
     var integrity: Integrity?
+    var ping: PingInfo?
     var pc: String?    // set here: the PC it was recorded on
     var pcKey: String?
     var key: String { "\(pcKey ?? ""):\(id)" }

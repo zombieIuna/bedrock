@@ -136,6 +136,7 @@ public static class Recorder {
             ff.Exited += (_, _) => { if (!stopping) { LastError = errBuf.ToString().Trim(); Store.Log("recorder stopped: " + LastError); Event?.Invoke(new JsonObject { ["type"] = "recError", ["error"] = LastError.Length > 0 ? LastError : "The capture stopped." }); } };
             stopping = false;
             watcher = new Thread(Watch) { IsBackground = true, Priority = ThreadPriority.BelowNormal }; watcher.Start();
+            PingMeter.Start();
             Event?.Invoke(new JsonObject { ["type"] = "recState" });
         }
     }
@@ -148,6 +149,7 @@ public static class Recorder {
             if (!ff.WaitForExit(6000)) try { ff.Kill(); } catch { }
             ff = null;
             desk?.Dispose(); mic?.Dispose(); desk = mic = null;
+            PingMeter.Stop();
         }
         Thread.Sleep(300);
         lock (gate) { try { if (capDir != null) Directory.Delete(capDir, true); } catch { } pieces.Clear(); }
@@ -227,7 +229,7 @@ public static class Recorder {
         var part = path + ".part";
         try {
             using var o = new FileStream(part, FileMode.CreateNew);
-            using (var init = File.OpenRead(Path.Combine(capDir, "init.mp4"))) init.CopyTo(o);
+            o.Write(Init());
             foreach (var p in take) using (var s = new FileStream(p.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) s.CopyTo(o);
         } catch { try { File.Delete(part); } catch { } throw; }
         Rewrap(part, path);
@@ -237,20 +239,36 @@ public static class Recorder {
     }
 
     // ---------------- recordings ----------------
+    /// the capture's header piece (init.mp4), once FFmpeg has finished writing it (it's locked while being written)
+    static byte[] Init() {
+        var f = Path.Combine(capDir, "init.mp4");
+        byte[] prev = null;
+        for (int i = 0; i < 100; i++) {
+            try {
+                using var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var b = new byte[fs.Length]; fs.ReadExactly(b);
+                if (b.Length > 0 && prev != null && b.AsSpan().SequenceEqual(prev)) return b;
+                prev = b;
+            } catch (IOException) { }
+            if (!Running) break;
+            Thread.Sleep(100);
+        }
+        throw new BedrockError("The capture didn't start. " + (LastError ?? ""));
+    }
+
     /// the session a recording is about to get (so the verified panel can show its code before it starts)
     public static JsonObject Preview(string mode, JsonObject game, JsonObject meta) => NewSession(mode, game, meta);
 
     public static JsonObject Start(string mode, JsonObject game, JsonObject meta, JsonObject preset = null, bool nextPiece = false) {
         EnsureEngine();
         // the capture's header piece appears within a second of starting
-        for (int i = 0; i < 80 && !File.Exists(Path.Combine(capDir, "init.mp4")); i++) Thread.Sleep(100);
-        if (!File.Exists(Path.Combine(capDir, "init.mp4"))) throw new BedrockError("The capture didn't start. " + (LastError ?? ""));
+        var header = Init();
         lock (gate) {
             if (current != null) throw new BedrockError("Already recording.");
             var session = preset ?? NewSession(mode, game, meta);
             var path = OutPath(session, mode == "prerecord" ? "Verified" : mode == "detailed" ? "Session" : "Recording");
             var r = new Rec { Session = session, Path = path, Started = DateTime.Now, Out = new FileStream(path + ".part", FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20) };
-            using (var init = File.OpenRead(Path.Combine(capDir, "init.mp4"))) init.CopyTo(r.Out);
+            r.Out.Write(header);
             // normally from the piece in progress right now (so the last seconds are kept); for a verified recording
             // from the next one, which starts after the panel is on screen
             r.NextPiece = Dropped + pieces.Count + (nextPiece ? 1 : 0);
@@ -353,6 +371,7 @@ public static class Recorder {
             if (double.TryParse(o, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d)) session["duration"] = Math.Round(d, 1);
         } catch { }
         session["size"] = new FileInfo(path).Length;
+        if (DateTime.TryParse((string)session["started"], out var t0) && DateTime.TryParse((string)session["ended"], out var t1) && PingMeter.For(t0, t1) is JsonObject ping) session["ping"] = ping;
         using (var f = File.OpenRead(path)) session["sha256"] = Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
         // username: shown, hashed or left out - as chosen
         var mode = (string)session["usernameMode"] ?? (string)Cfg["usernameMode"];
@@ -409,6 +428,8 @@ public static class Sessions {
         lock (P) {
             var s = L.FirstOrDefault(x => (string)x["id"] == id); if (s == null) return;
             if (files) foreach (var f in new[] { (string)s["file"], (string)s["thumb"], Path.ChangeExtension((string)s["file"] ?? "x", ".bedrock.json") }) try { if (f != null && File.Exists(f)) File.Delete(f); } catch { }
+            // the game's folder goes too once nothing is left in it
+            if (files) try { var d = Path.GetDirectoryName((string)s["file"]); if (d != null && Directory.Exists(d) && !Directory.EnumerateFileSystemEntries(d).Any()) Directory.Delete(d); } catch { }
             L.Remove(s); Save();
         }
     }

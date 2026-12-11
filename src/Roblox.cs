@@ -15,6 +15,9 @@ public static class Roblox {
     static readonly Regex Join = new(@"placeid:(\d+),.*?universeid:(\d+)", RegexOptions.Compiled);
     static readonly Regex User = new(@"""UserId""(?:%3a|:)(\d+)", RegexOptions.Compiled);
     static JsonObject last; static DateTime lastAt;
+    static readonly Regex Udmux = new(@"UDMUX Address = ([0-9.]+)", RegexOptions.Compiled);
+    static string server; // the game server you're connected to (only for the ping meter; never stored)
+    public static string Server() { Current(); return server; }
 
     static JsonObject Cache => (Store.Settings["roblox"] as JsonObject) ?? (JsonObject)(Store.Settings["roblox"] = new JsonObject { ["games"] = new JsonObject(), ["users"] = new JsonObject() });
 
@@ -33,6 +36,7 @@ public static class Roblox {
                 var text = new StreamReader(fs).ReadToEnd();
                 var m = Join.Matches(text); if (m.Count > 0) { o["placeId"] = long.Parse(m[^1].Groups[1].Value); o["universeId"] = long.Parse(m[^1].Groups[2].Value); }
                 var u = User.Matches(text); if (u.Count > 0) o["userId"] = long.Parse(u[^1].Groups[1].Value);
+                var sv = Udmux.Matches(text); server = sv.Count > 0 ? sv[^1].Groups[1].Value : null;
                 o["logTime"] = log.LastWriteTime.ToString("o");
             }
         } catch (Exception e) { Store.Log("roblox log: " + e.Message); }
