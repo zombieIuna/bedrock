@@ -211,6 +211,7 @@ sealed partial class MainForm : Form {
             menu.Items.Add("Open Bedrock", null, (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
             menu.Items.Add("Save clip", null, (_, _) => Task.Run(() => HotKey(1)));
             menu.Items.Add("Start / stop recording", null, (_, _) => Task.Run(() => HotKey(2)));
+            menu.Items.Add("Verified panel: full / bar / hidden", null, (_, _) => BeginInvoke(CyclePanel));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit", null, (_, _) => { quitting = true; Close(); });
             tray.ContextMenuStrip = menu;
@@ -235,8 +236,14 @@ sealed partial class MainForm : Form {
             var c = Recorder.Cfg;
             if (id == 1) { if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record", Toast.Kind.Warn); return; } Toast.Show(this, "Saving clip…", $"Last {c["bufferMin"]} minutes", Toast.Kind.Rec); Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()); }
             else if (id == 2) { if (Recorder.Recording) StopRec(); else { StartRec("fast", Recorder.GuessGame(), AutoMeta()); Toast.Show(this, "Recording started", $"{c["hkRecord"]} again to stop", Toast.Kind.Rec); } }
+            else if (id == 4) Invoke(CyclePanel);
             else if (id == 3) { if (Recorder.Recording) StopRec(); else { var g = (Store.Settings["rec"]["lastGame"] as JsonObject) ?? Recorder.GuessGame(); StartRec("prerecord", g, AutoMeta()); } }
         } catch (Exception e) { Toast.Show(this, "Couldn't record", e.Message, Toast.Kind.Warn); }
+    }
+    void CyclePanel() {
+        if (panel == null || panel.IsDisposed) { Toast.Show(this, "No verified recording running", $"Start one with {Recorder.Cfg["hkPre"]}", Toast.Kind.Info); return; }
+        panel.Cycle();
+        Toast.Show(this, "Verified panel: " + panel.ViewName, panel.ViewName == "hidden" ? "Noted in the recording's proof as a hidden stretch" : $"{Recorder.Cfg["hkPanel"]} to change", Toast.Kind.Info);
     }
     JsonObject AutoMeta() {
         var c = Recorder.Cfg; var m = new JsonObject { ["usernameMode"] = (string)c["usernameMode"] };
@@ -251,7 +258,10 @@ sealed partial class MainForm : Form {
         if (game != null) { Store.Settings["rec"]["lastGame"] = game.DeepClone(); Store.SaveSettings(); }
         var exe = (string)game?["platform"] == "Roblox" ? "RobloxPlayerBeta.exe" : (string)game?["exe"] ?? "";
         var shown = Recorder.Preview(mode, game, meta);
-        Invoke(() => { panel?.Close(); panel = new VerifiedPanel(shown, exe); panel.Show(); });
+        Invoke(() => {
+            panel?.Close(); panel = new VerifiedPanel(shown, exe, (int?)Recorder.Cfg["panelAuto"] ?? 20); panel.Show();
+            Toast.Show(this, "Verified pre-record", $"{Recorder.Cfg["hkPanel"]} shrinks or hides the panel");
+        });
         try {
             var s = Recorder.Start(mode, game, meta, shown, nextPiece: true);
             BeginInvoke(UpdateTray);
@@ -473,7 +483,7 @@ sealed partial class MainForm : Form {
             case "recState": { var st = Recorder.State(); var cfg = (JsonObject)Recorder.Cfg.DeepClone(); cfg.Remove("accountKey"); if (cfg["backup"] is JsonObject bk) bk.Remove("key"); st["cfg"] = cfg; st["hotkeys"] = hkState.DeepClone(); st["game"] = Recorder.GuessGame(); st["roblox"] = Roblox.Current(); return st; }
             case "recSettings": {
                 var c = Recorder.Cfg; bool wasBuffer = (bool?)c["buffer"] ?? false; var oldDir = (string)c["dir"];
-                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "usernameMode" or "username") c[k] = v?.DeepClone();
+                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "hkPanel" or "panelAuto" or "usernameMode" or "username") c[k] = v?.DeepClone();
                 Store.SaveSettings();
                 Invoke(RegisterKeys);
                 if ((string)c["dir"] != oldDir) Invoke(MapMedia);

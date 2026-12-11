@@ -102,14 +102,14 @@ abstract class GlassWindow : Form {
 
     Bitmap bmp; bool privOk;
     public void Render() {
-        if (IsDisposed || !IsHandleCreated) return;
+        if (IsDisposed || !IsHandleCreated || !Visible) return;
         var sz = Measure();
         if (bmp == null || bmp.Width != sz.Width || bmp.Height != sz.Height) { bmp?.Dispose(); bmp = new Bitmap(sz.Width, sz.Height, PixelFormat.Format32bppArgb); }
         using (var g = Graphics.FromImage(bmp)) {
             g.Clear(Solid ? Color.FromArgb(255, 26, 27, 30) : Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             // opaque background -> ClearType (sharpest); see-through -> grayscale anti-aliasing
-            g.TextRenderingHint = Solid ? TextRenderingHint.ClearTypeGridFit : TextRenderingHint.AntiAliasGridFit; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             var card = new RectangleF(MathF.Round(M), MathF.Round(M * 0.7f), MathF.Round(sz.Width - 2 * M), MathF.Round(sz.Height - M * 1.7f)); // whole pixels = sharp edges
             if (!Solid) Shadow(g, card, Radius(card));
             Draw(g, card);
@@ -165,7 +165,9 @@ abstract class GlassWindow : Form {
     }
     protected void Card(Graphics g, RectangleF r, float rad) {
         using var p = Round(r, rad);
-        using (var b = new SolidBrush(Glass)) g.FillPath(b, p);
+        // the card itself is solid so text is drawn against a real colour (clean edges, ClearType); the glass look
+        // comes from the whole window's opacity instead
+        using (var b = new SolidBrush(Color.FromArgb(255, 30, 31, 34))) g.FillPath(b, p);
         using (var hi = new Pen(Color.FromArgb(22, 255, 255, 255), 1f)) g.DrawLine(hi, r.X + rad, r.Y + 1.5f, r.Right - rad, r.Y + 1.5f);
         using var edge = Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), rad); // 1px line on the pixel grid
         using var pen = new Pen(Edge, 1f); g.DrawPath(pen, edge);
@@ -207,6 +209,21 @@ sealed class VerifiedPanel : GlassWindow {
     readonly List<Procs.Info> snapshot;
     public readonly string SnapshotSha;
     bool compact; DateTime? gameSince; float morph = 0; // 0 = full panel, 1 = badge
+    int view; bool touched; // 0 full, 1 corner bar, 2 hidden; touched = you changed it (no more automatic shrinking)
+    readonly int autoShrink; // seconds the game must be in front before it shrinks; 0 = start small, -1 = never
+    readonly List<(TimeSpan at, int view)> views = new();
+    public static readonly string[] ViewNames = { "full panel", "corner bar", "hidden" };
+    public string ViewName => ViewNames[view];
+    /// full -> corner bar -> hidden -> full. Every change is written into the recording's proof, so a hidden
+    /// stretch is a disclosed gap, not something that looks like a cut.
+    public void Cycle() => SetView((view + 1) % 3, true);
+    void SetView(int v, bool byUser) {
+        if (v == view) return;
+        view = v; touched |= byUser; views.Add((DateTime.Now - start, v));
+        compact = v == 1;
+        if (v == 2) { Opacity255 = 0; Render(); Hide(); return; }
+        Opacity255 = 236; Place(); if (!Visible) Show(); Render();
+    }
     readonly System.Threading.Timer poll;
     readonly Image gameIcon;
     readonly Font fTitle, fSub, fCaps, fName, fBody, fSmall, fClock, fMonoS, fBadge;
@@ -214,8 +231,8 @@ sealed class VerifiedPanel : GlassWindow {
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
 
-    public VerifiedPanel(JsonObject session, string gameExe) {
-        this.session = session; this.gameExe = gameExe;
+    public VerifiedPanel(JsonObject session, string gameExe, int autoShrink = 20) {
+        this.session = session; this.gameExe = gameExe; this.autoShrink = autoShrink; Opacity255 = 236;
         fTitle = F(15, FontStyle.Bold); fSub = F(12); fCaps = F(11, FontStyle.Bold); fName = F(16, FontStyle.Bold); fBody = F(13);
         fSmall = F(12); fClock = Mono(26); fMonoS = Mono(11, FontStyle.Regular); fBadge = Mono(13);
         try { var ic = (string)session["game"]?["icon"]; if (ic != null && File.Exists(ic)) gameIcon = Image.FromFile(ic); } catch { }
@@ -254,7 +271,8 @@ sealed class VerifiedPanel : GlassWindow {
         } catch { }
     }
     protected override void Step() {
-        if (compact) return;
+        if (touched || view != 0 || autoShrink < 0) return;
+        if (autoShrink == 0) { SetView(1, false); return; }
         bool gameUp = false;
         try {
             GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
@@ -262,7 +280,7 @@ sealed class VerifiedPanel : GlassWindow {
             gameUp = string.Equals(p.ProcessName + ".exe", gameExe, StringComparison.OrdinalIgnoreCase);
         } catch { }
         if (gameUp) gameSince ??= DateTime.Now; else gameSince = null;
-        if (gameSince != null && (DateTime.Now - gameSince.Value).TotalSeconds > 20) { compact = true; Place(); }
+        if (gameSince != null && (DateTime.Now - gameSince.Value).TotalSeconds > autoShrink) SetView(1, false);
     }
 
     protected override void Draw(Graphics g, RectangleF c) {
@@ -369,6 +387,7 @@ sealed class VerifiedPanel : GlassWindow {
             ["snapshotSha256"] = SnapshotSha,
             ["snapshot"] = new JsonArray(snapshot.Select(x => (JsonNode)new JsonObject { ["name"] = x.Name, ["publisher"] = x.Publisher, ["signed"] = x.Signed, ["windows"] = x.Microsoft }).ToArray()),
             ["events"] = ev,
+            ["panel"] = new JsonArray(views.Select(x => (JsonNode)new JsonObject { ["t"] = Math.Round(x.at.TotalSeconds, 1), ["view"] = ViewNames[x.view] }).ToArray()),
         };
     }
     protected override void OnFormClosed(FormClosedEventArgs e) { poll.Dispose(); gameIcon?.Dispose(); base.OnFormClosed(e); }
@@ -476,7 +495,7 @@ public static class Hotkeys {
     }
     public static JsonObject Register(IntPtr h, JsonObject cfg) {
         var r = new JsonObject();
-        foreach (var (id, key) in new[] { (1, "hkClip"), (2, "hkRecord"), (3, "hkPre") }) {
+        foreach (var (id, key) in new[] { (1, "hkClip"), (2, "hkRecord"), (3, "hkPre"), (4, "hkPanel") }) {
             UnregisterHotKey(h, id);
             var s = (string)cfg[key];
             r[key] = Parse(s, out var m, out var vk) && RegisterHotKey(h, id, m | 0x4000 /* no repeat */, vk);

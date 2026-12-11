@@ -34,7 +34,7 @@ public static class Recorder {
             void D(string k, JsonNode v) { if (c[k] == null) c[k] = v; }
             D("dir", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Bedrock"));
             D("fps", 60); D("quality", 23); D("bufferMin", 5); D("buffer", false); D("desktopAudio", true); D("mic", false);
-            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8");
+            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8"); D("hkPanel", "Ctrl+Shift+F9"); D("panelAuto", 20);
             // the first defaults clashed with NVIDIA's overlay (Alt+F9 / Alt+F10)
             if ((string)c["hkClip"] == "Alt+F10" && (string)c["hkRecord"] == "Alt+F9") { c["hkClip"] = "F8"; c["hkRecord"] = "Ctrl+F8"; c["hkPre"] = "Ctrl+Shift+F8"; }
             D("usernameMode", "show"); D("lockAfter", false);

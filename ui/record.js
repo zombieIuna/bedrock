@@ -420,6 +420,7 @@ VIEWS.session = {
       ${serversBlock(s.servers)}
       ${it ? `<h2>Verified session</h2>
         <p class="small muted">These lists are exactly what the panel showed on screen at the start of the video. Apps hash ${hashEl(it.snapshotSha256)}</p>
+        ${it.panel?.length ? `<p class="small">Panel on screen: <span class="mono">0:00</span> full panel${it.panel.map(x => ` → <span class="mono">${dur(x.t)}</span> ${x.view === 'hidden' ? '<b style="color:var(--warn)">hidden</b>' : esc(x.view)}`).join('')}</p>` : ''}
         <div class="grid2">
           <div><h3>Running when recording started</h3><div class="list">${it.snapshot.filter(x => !x.windows).map(x => `<div class="row static" style="min-height:30px"><span class="grow t">${esc(x.name)}</span><span class="chip ${x.signed ? '' : 'warn'}">${esc(x.publisher)}${x.signed ? '' : ' · not signed'}</span></div>`).join('') || '<p class="muted small">Only Windows itself.</p>'}</div>
             <p class="small faint">+ ${it.snapshot.filter(x => x.windows).length} Windows processes</p></div>
@@ -462,6 +463,8 @@ function recSettingsSection(t) {
       <span>Save clip (replay buffer)</span><input class="in sm mono" data-m="r.hkClip" value="${hk('hkClip')}" style="width:170px">
       <span>Start / stop recording</span><input class="in sm mono" data-m="r.hkRecord" value="${hk('hkRecord')}" style="width:170px">
       <span>Verified pre-record</span><input class="in sm mono" data-m="r.hkPre" value="${hk('hkPre')}" style="width:170px">
+      <span>Verified panel: full / bar / hidden</span><input class="in sm mono" data-m="r.hkPanel" value="${hk('hkPanel')}" style="width:170px">
+      <span>Shrink the verified panel</span><select class="in sm" data-m="r.panelAuto" style="width:auto">${[[0, 'Start as the corner bar'], [10, 'When the game has been in front 10 s'], [20, 'When the game has been in front 20 s'], [60, 'When the game has been in front 1 min'], [-1, 'Only when I press the hotkey']].map(([v, l]) => `<option value="${v}" ${+(c.panelAuto ?? 20) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
     </div>
     ${Object.entries(st.hotkeys || {}).some(([, v]) => v === false) ? callout('warn', 'alert', 'A hotkey is taken', 'Another app already uses one of these key combos - pick a different one.') : ''}
     <div class="btns"><button class="btn" data-act="recSave">${ic('check')}Save hotkeys & encoder</button></div>
@@ -487,7 +490,7 @@ function recSettingsSection(t) {
 }
 Object.assign(ACT, {
   recDir: async () => { const d = await call('pickFolder', { title: 'Save recordings in…' }); if (d) recSettings({ dir: d }); },
-  recSave: () => { const r = F().r || {}; const p = {}; for (const k of ['encoder', 'hkClip', 'hkRecord', 'hkPre']) if (r[k] != null) p[k] = r[k]; return recSettings(p).then(() => notice('Saved', 'good')); },
+  recSave: () => { const r = F().r || {}; const p = {}; for (const k of ['encoder', 'hkClip', 'hkRecord', 'hkPre', 'hkPanel']) if (r[k] != null) p[k] = r[k]; return recSettings(p).then(() => notice('Saved', 'good')); },
   audDesk: () => recSettings({ desktopAudio: !S.rec.cfg.desktopAudio }),
   audMic: () => recSettings({ mic: !S.rec.cfg.mic }),
   bkOn: () => bkSettings({ on: !S.backup.on }),
@@ -506,6 +509,7 @@ const _settingsChange = VIEWS.settings.onChange;
 VIEWS.settings.onChange = (k, el) => {
   if (k === 'bk.chainId') return bkSettings({ chainId: el.value });
   if (k === 'r.encoder') return recSettings({ encoder: el.value });
+  if (k === 'r.panelAuto') return recSettings({ panelAuto: +el.value });
   return _settingsChange?.(k, el);
 };
 
