@@ -292,12 +292,75 @@ final class AppModel: ObservableObject {
         if let sd = try? await call(key, "/api/sessions"), var ss = try? JSONDecoder().decode([GameSession].self, from: sd) {
             for x in ss.indices { ss[x].pc = pcName; ss[x].pcKey = key }
             var all = state.sessions ?? []
-            all.removeAll { $0.pcKey == key }
+            all.removeAll { $0.pcKey == key || $0.pcKey == nil } // the PC's list replaces what it sent before (deleted ones go)
             all.append(contentsOf: ss)
             state.sessions = all
             await fetchPictures(key, ss)
         }
+        // 5. encrypted recording backups that PC wants kept here (older Bedrock versions don't ask)
+        try? await syncBackups(key)
         if let j = idx(key) { state.links?[j].lastSync = Date() }
+    }
+
+    // MARK: recording backups kept on this phone
+    nonisolated static func freeSpace() -> Int64 {
+        let u = URL(fileURLWithPath: NSHomeDirectory())
+        return (try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
+    }
+    nonisolated static func sha256File(_ u: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: u) else { return nil }
+        defer { try? h.close() }
+        var sha = SHA256()
+        while let d = try? h.read(upToCount: 1 << 20), !d.isEmpty { sha.update(data: d) }
+        return sha.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+    struct BackupPlan: Codable { var want: [Want]; var drop: [String]; struct Want: Codable { var id: String; var name: String?; var size: Int64?; var collection: String? } }
+    /// tells the PC how much room this phone has and which backups it holds; the PC answers what to fetch
+    private func checkIn(_ key: String) async throws -> BackupPlan {
+        let have = (state.backups ?? []).filter { $0.pcKey == key && FileManager.default.fileExists(atPath: Disk.backup($0.id).path) }.map { $0.id }
+        let body = try JSONSerialization.data(withJSONObject: ["free": AppModel.freeSpace(), "have": have] as [String: Any])
+        return try JSONDecoder().decode(BackupPlan.self, from: try await call(key, "/api/backups", method: "POST", body: body))
+    }
+    private func syncBackups(_ key: String) async throws {
+        let plan = try await checkIn(key)
+        if !plan.drop.isEmpty { // forgotten on the PC
+            for id in plan.drop { try? FileManager.default.removeItem(at: Disk.backup(id)) }
+            state.backups?.removeAll { $0.pcKey == key && plan.drop.contains($0.id) }
+        }
+        var got = false
+        for w in plan.want {
+            if let size = w.size, AppModel.freeSpace() - size < 3 << 30 { break } // the phone keeps 3 GB for itself
+            guard let tmp = try? await download(key, "/api/rockfile?id=\(w.id)") else { continue }
+            let sum = await Task.detached { AppModel.sha256File(tmp) }.value
+            guard sum == w.id.lowercased() else { try? FileManager.default.removeItem(at: tmp); continue } // only an exact copy is kept
+            let dest = Disk.backup(w.id)
+            try? FileManager.default.removeItem(at: dest)
+            do { try FileManager.default.moveItem(at: tmp, to: dest) } catch { try? FileManager.default.removeItem(at: tmp); continue }
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dest.path)
+            var all = state.backups ?? []; all.removeAll { $0.id == w.id }
+            all.append(PhoneBackup(id: w.id, name: w.name, size: w.size, collection: w.collection, pc: links.first { $0.key == key }?.pc, pcKey: key, stored: Date()))
+            state.backups = all; got = true; save()
+        }
+        if got { _ = try? await checkIn(key) } // the PC can drop its waiting copy now
+    }
+    private func download(_ key: String, _ path: String) async throws -> URL {
+        guard let i = idx(key) else { throw LinkError.msg("Not paired with that PC.") }
+        let link = links[i]
+        guard let tok = token(link), !link.hosts.isEmpty else { throw LinkError.msg("Not paired with \(link.pc).") }
+        let h = link.hosts.first { "\($0.a):\($0.p)" == link.lastHost } ?? link.hosts[0]
+        var r = URLRequest(url: URL(string: "https://\(h.a):\(h.p)\(path)")!)
+        r.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        r.timeoutInterval = 60
+        let (u, resp) = try await session(link.fingerprint).download(for: r)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { try? FileManager.default.removeItem(at: u); throw LinkError.msg("The PC didn't send it.") }
+        let keep = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.moveItem(at: u, to: keep)
+        return keep
+    }
+    func deleteBackup(_ b: PhoneBackup) {
+        try? FileManager.default.removeItem(at: Disk.backup(b.id))
+        state.backups?.removeAll { $0.id == b.id }
+        save()
     }
     struct PushResult: Codable { var saved: [String]; var kept: [String] }
     struct PullResult: Codable { var now: Int64; var notes: [Note] }

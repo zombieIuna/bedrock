@@ -580,8 +580,8 @@ VIEWS.entry = {
       ${m.description ? `<p style="white-space:pre-wrap">${esc(m.description)}</p>` : ''}
       <h2>Where it's stored</h2>
       ${locs.length ? `<div class="list">${locs.map((l, i) => `
-        <div class="row static">${ic(l.kind === 'remote' ? (l.type === 'alias' ? 'drive' : 'cloud') : 'drive')}
-          <div class="grow"><div class="t">${l.kind === 'remote' ? esc(l.remote) + ` <span class="faint small">${esc(S.remotes.find(r => r.name === l.remote)?.label || l.type || '')}</span>` : 'This PC'}</div><div class="s mono">${esc(l.path)}</div></div>
+        <div class="row static">${ic(l.kind === 'remote' ? (l.type === 'alias' ? 'drive' : 'cloud') : l.kind === 'device' ? 'phone' : 'drive')}
+          <div class="grow"><div class="t">${l.kind === 'remote' ? esc(l.remote) + ` <span class="faint small">${esc(S.remotes.find(r => r.name === l.remote)?.label || l.type || '')}</span>` : l.kind === 'device' ? esc(l.name) + ` <span class="faint small">${l.state === 'stored' ? 'on the phone since ' + esc(full(l.stored)) : l.state === 'gone' ? 'deleted on the phone' : 'waiting for the phone to fetch it'}</span>` : 'This PC'}</div><div class="s mono">${l.kind === 'device' ? '' : esc(l.path)}</div></div>
           ${l.kind === 'remote' && l.type !== 'alias' ? `<button class="btn sm" data-act="mkLink" data-arg="${i}">${ic('link')}${l.link ? 'New link' : 'Share link'}</button>` : ''}
           ${l.kind === 'local' ? `<button class="btn sm ghost" data-act="reveal" data-arg="${esc(l.path)}">${ic('folderopen')}Show</button>` : ''}
         </div>
@@ -596,10 +596,10 @@ VIEWS.entry = {
       ${g?.mods?.length ? `<h3>Mods in the instance</h3><div class="btns">${g.mods.map(x => `<span class="chip">${esc(x)}</span>`).join('')}</div>` : ''}
       <h2>Open it</h2>
       <div class="grid2">
-        <div class="field"><label>From</label><select class="in" data-m="from">${locs.map((l, i) => `<option value="${i}" ${+f.from === i ? 'selected' : ''}>${l.kind === 'remote' ? esc(l.remote) + ' (streamed, no download copy)' : 'This PC: ' + esc(l.path)}</option>`).join('')}</select></div>
+        <div class="field"><label>From</label><select class="in" data-m="from">${locs.map((l, i) => `<option value="${i}" ${+f.from === i ? 'selected' : ''} ${l.kind === 'device' ? 'disabled' : ''}>${l.kind === 'remote' ? esc(l.remote) + ' (streamed, no download copy)' : l.kind === 'device' ? esc(l.name) + ' (on the phone)' : 'This PC: ' + esc(l.path)}</option>`).join('')}</select></div>
         <div class="field"><label>To</label>${seg('dest', f.dest, [['temp', 'Temp folder'], ['pick', 'Pick a folder']])}${f.dest === 'pick' ? `<div class="hint mono">${esc(f.destDir || '')} <a class="link" data-act="pickDest">pick</a></div>` : `<div class="hint">${esc(S.settings.tempDir)}\\out</div>`}</div>
       </div>
-      ${decryptKeys(f, e.chain)}
+      ${e.meta?.autoKey ? callout('good', 'key', 'An automatic recording backup', 'Bedrock fills in its password for you - just press Decrypt.') : decryptKeys(f, e.chain)}
       <div class="btns"><button class="btn primary" data-act="entryDecrypt" ${f.busy ? 'disabled' : ''}>${ic('unlock')}Decrypt</button><button class="btn" data-act="entryInfo" ${f.busy ? 'disabled' : ''}>${ic('eye')}Just read what's inside</button></div>
       ${f.job ? `${jb(f.job)}` : ''}
       ${f.result ? resultBox(f.result) : ''}
@@ -661,7 +661,8 @@ Object.assign(ACT, {
 });
 function entryOpen(body) {
   const t = tab(); const f = t.f; const e = S.index.find(x => x.id === t.arg);
-  const l = e.locations[+f.from || 0]; if (!l) throw new Error('No copy to open.');
+  const l = f.from != null ? e.locations[+f.from] : e.locations.find(x => x.kind !== 'device'); if (!l) throw new Error('No copy to open.');
+  if (l.kind === 'device') throw new Error(`That copy is on ${l.name} - pick one on this PC or a cloud.`);
   const from = l.kind === 'remote' ? { remote: l.remote, path: l.path } : { path: l.path };
   if (body && f.dest === 'pick' && !f.destDir) throw new Error('Pick a folder (or use Temp).');
   return runDecrypt(t, { from, expect: e.id, password: f.password || '', keyfiles: f.keyfiles || [], chainId: f.chainId || null, dest: body && f.dest === 'pick' ? f.destDir : null }, body);

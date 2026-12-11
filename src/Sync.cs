@@ -186,7 +186,9 @@ public static class Sync {
                 var ip = Ip(c);
                 var (code, json) = Route(method, path, headers, body, ip);
                 if (code is 401 or 403 or 404) { Fail(ip); await Task.Delay(700); } // slow down anyone guessing
-                await Send(ssl, code, json);
+                // videos and backups stream from disk; only the routes below can ask for that
+                if (json is JsonObject fo && (string)fo["__file"] is string fp) await SendFile(ssl, fp, (string)fo["__type"], headers.TryGetValue("Range", out var rg) ? rg : null);
+                else await Send(ssl, code, json);
             } catch (Exception e) { if (e is not IOException) Store.Log("phone link: " + e.Message); }
         }
     }
@@ -217,6 +219,16 @@ public static class Sync {
         var body = Encoding.UTF8.GetBytes(json?.ToJsonString() ?? "{}");
         var head = $"HTTP/1.1 {code} {(code < 300 ? "OK" : "Error")}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         await s.WriteAsync(Encoding.ASCII.GetBytes(head)); await s.WriteAsync(body); await s.FlushAsync();
+    }
+
+    static async Task SendFile(Stream s, string path, string type, string range) {
+        using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, FileOptions.SequentialScan);
+        long len = f.Length, from = 0;
+        if (range != null && range.StartsWith("bytes=") && long.TryParse(range[6..].Split('-')[0], out var r0) && r0 > 0 && r0 < len) from = r0; // resume
+        var head = $"HTTP/1.1 {(from > 0 ? "206 Partial Content" : "200 OK")}\r\nContent-Type: {type}\r\nContent-Length: {len - from}\r\n"
+            + (from > 0 ? $"Content-Range: bytes {from}-{len - 1}/{len}\r\n" : "") + "Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        await s.WriteAsync(Encoding.ASCII.GetBytes(head));
+        f.Position = from; await f.CopyToAsync(s, 1 << 20); await s.FlushAsync();
     }
 
     static (int, JsonNode) Route(string method, string path, Dictionary<string, string> h, byte[] body, string from) {
@@ -276,6 +288,18 @@ public static class Sync {
                 var f = (string)s?["thumb"];
                 // a paired device asking for a missing picture isn't guessing: answer empty instead of 404 (which counts toward a ban)
                 return (200, f != null && File.Exists(f) ? new JsonObject { ["jpg"] = Convert.ToBase64String(File.ReadAllBytes(f)) } : new JsonObject());
+            }
+            case "/api/video": { // the recording itself, for "Download" on a linked PC
+                var f = (string)Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == q["id"])?["file"];
+                return f != null && File.Exists(f) ? (200, new JsonObject { ["__file"] = f, ["__type"] = "video/mp4" }) : (410, new JsonObject { ["error"] = "That recording isn't on this PC any more." });
+            }
+            case "/api/backups" when method == "POST": { // a phone: its free space + the backups it holds -> what to fetch
+                JsonObject b; try { b = JsonNode.Parse(body) as JsonObject; } catch { b = null; }
+                return (200, Backup.CheckIn(d, b));
+            }
+            case "/api/rockfile": { // an encrypted backup assigned to this phone (never anything else)
+                var f = Backup.FileFor(d, q["id"]);
+                return f != null ? (200, new JsonObject { ["__file"] = f, ["__type"] = "application/octet-stream" }) : (410, new JsonObject { ["error"] = "Not waiting for this phone." });
             }
             case "/api/gameicon": { // a Roblox game icon, cached on this PC (so the phone never asks Roblox itself), made small
                 var f = long.TryParse(q["id"], out var u) ? Path.Combine(Store.Dir, "thumbs", $"roblox-{u}.png") : null;

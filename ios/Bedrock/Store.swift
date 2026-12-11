@@ -89,11 +89,15 @@ struct GameSession: Codable, Identifiable, Hashable {
     var file: String?
     var integrity: Integrity?
     var ping: PingInfo?
+    var account: String? // keyed hash of the account (tells accounts apart without the user id)
     var pc: String?    // set here: the PC it was recorded on
     var pcKey: String?
     var key: String { "\(pcKey ?? ""):\(id)" }
     var modeName: String { mode == "prerecord" ? "Verified" : mode == "clip" ? "Clip" : mode == "detailed" ? "Session" : "Recording" }
 }
+
+// an encrypted recording backup a PC asked this phone to keep (it had more room); stays a .rock, never decrypted here
+struct PhoneBackup: Codable, Identifiable, Hashable { var id: String; var name: String?; var size: Int64?; var collection: String?; var pc: String?; var pcKey: String?; var stored: Date? }
 
 struct LinkInfo: Codable, Equatable {
     var pc: String
@@ -114,6 +118,7 @@ struct AppState: Codable {
     var links: [LinkInfo]?
     var sessions: [GameSession]?
     var thumbs: [String: Data]?
+    var backups: [PhoneBackup]?
     var lastPull: Int64 = 0
     var lastSync: Date?
     var faceID = false
@@ -151,6 +156,12 @@ enum Disk {
         var u = d; var rv = URLResourceValues(); rv.isExcludedFromBackup = true; try? u.setResourceValues(rv)
         return d.appendingPathComponent("state.bin")
     }
+    static var backupsDir: URL {
+        let d = url.deletingLastPathComponent().appendingPathComponent("Backups", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.complete])
+        return d
+    }
+    static func backup(_ id: String) -> URL { backupsDir.appendingPathComponent(String(id.filter { $0.isHexDigit }.prefix(64)) + ".rock") }
     static var key: SymmetricKey {
         if let k = Keychain.get("vault") { return SymmetricKey(data: k) }
         let k = SymmetricKey(size: .bits256)
@@ -170,6 +181,7 @@ enum Disk {
     }
     static func wipe() {
         try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: backupsDir)
         Keychain.deleteAll() // the vault key and every PC's token
     }
 }

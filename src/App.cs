@@ -167,6 +167,7 @@ sealed partial class MainForm : Form {
         Peers.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
         Recorder.Event = e => {
             Post(new JsonObject { ["type"] = "rec", ["event"] = e });
+            if ((string)e["type"] == "recSaved" && Vault.Unlocked && Backup.On) { var sid = (string)e["session"]["id"]; Task.Run(() => { try { BackupSession(sid); } catch (Exception ex) { BeginInvoke(() => Toast.Show(this, "Backup didn't start", ex.Message, Toast.Kind.Warn)); } }); }
             if ((string)e["type"] == "recSaved") { var ses = (JsonObject)e["session"]; var secs = (int)((double?)ses["duration"] ?? 0); Toast.Show(this, (string)ses["mode"] == "clip" ? "Clip saved" : (string)ses["mode"] == "prerecord" ? "Verified session saved" : "Recording saved", $"{ses["game"]?["name"] ?? "Desktop"} · {secs / 60}:{secs % 60:00}", Toast.Kind.Saved); }
             if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"], Toast.Kind.Warn);
             BeginInvoke(UpdateTray);
@@ -239,7 +240,8 @@ sealed partial class MainForm : Form {
     }
     JsonObject AutoMeta() {
         var c = Recorder.Cfg; var m = new JsonObject { ["usernameMode"] = (string)c["usernameMode"] };
-        { var r = Roblox.Current(); var u = (string)r["username"] ?? (string)c["username"]; if (u != null) m["username"] = u; } // dropped at the end unless "show"
+        { var r = Roblox.Current(); var u = (string)r["username"] ?? (string)c["username"]; if (u != null) m["username"] = u; // dropped at the end unless "show"
+          if (r["userId"] != null) m["userId"] = r["userId"].DeepClone(); } // only used to tell accounts apart, never stored
         return m;
     }
     JsonObject StartRec(string mode, JsonObject game, JsonObject meta) {
@@ -468,7 +470,7 @@ sealed partial class MainForm : Form {
             case "peerSessions": return Peers.Sessions().GetAwaiter().GetResult();
             case "peerThumb": return Peers.Thumb((string)m["peer"], (string)m["id"]).GetAwaiter().GetResult();
             // ---- recording ----
-            case "recState": { var st = Recorder.State(); st["cfg"] = Recorder.Cfg.DeepClone(); st["hotkeys"] = hkState.DeepClone(); st["game"] = Recorder.GuessGame(); st["roblox"] = Roblox.Current(); return st; }
+            case "recState": { var st = Recorder.State(); var cfg = (JsonObject)Recorder.Cfg.DeepClone(); cfg.Remove("accountKey"); if (cfg["backup"] is JsonObject bk) bk.Remove("key"); st["cfg"] = cfg; st["hotkeys"] = hkState.DeepClone(); st["game"] = Recorder.GuessGame(); st["roblox"] = Roblox.Current(); return st; }
             case "recSettings": {
                 var c = Recorder.Cfg; bool wasBuffer = (bool?)c["buffer"] ?? false; var oldDir = (string)c["dir"];
                 foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "usernameMode" or "username") c[k] = v?.DeepClone();
@@ -492,6 +494,25 @@ sealed partial class MainForm : Form {
             case "sessions": return Sessions.All();
             case "sessionUpdate": Sessions.Update((string)m["id"], (JsonObject)m["fields"]); return Sessions.All();
             case "sessionDelete": Sessions.Delete((string)m["id"], (bool?)m["files"] ?? false); return Sessions.All();
+            case "accountName": Recorder.NameAccount((string)m["key"], (string)m["name"], true); return Command("recState", new JsonObject());
+            case "sessionCopy": return StartJob("Saving a copy", j => {
+                var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == (string)m["id"]) ?? throw new BedrockError("Recording not found.");
+                var to = (string)m["to"]; CopyWithProgress(j, (string)s["file"], to); return new JsonObject { ["path"] = to };
+            });
+            case "peerVideo": return StartJob("Downloading from " + ((string)m["pc"] ?? "the other PC"), j => {
+                var to = (string)m["to"];
+                Peers.Download((string)m["peer"], (string)m["id"], to, (d, t) => Progress(j, "Downloading", d, t), j.Cts.Token).GetAwaiter().GetResult();
+                return new JsonObject { ["path"] = to };
+            });
+            case "backupState": return Backup.State();
+            case "backupSettings": {
+                var c = Backup.Cfg;
+                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "on" or "copies" or "phones" or "keepPc" or "remotes" or "chainId") c[k] = v?.DeepClone();
+                if ((bool?)c["on"] == true) Backup.Key();
+                Store.SaveSettings(); return Backup.State();
+            }
+            case "backupKey": return Backup.Key();
+            case "backupSession": return BackupSession((string)m["id"]);
             case "robloxNow": return Roblox.Current();
             case "robloxPlace": return Roblox.ByPlace(long.Parse(((string)m["placeId"] ?? "").Trim()));
             case "init": {
@@ -706,6 +727,33 @@ sealed partial class MainForm : Form {
         for (int i = 2; ; i++) { var p = Path.Combine(d, $"{b} ({i}){e}"); if (!File.Exists(p) && !Directory.Exists(p)) return p; }
     }
 
+    /// encrypted copy of one recording to the clouds / phone with the most room (Settings → Recording → Backups)
+    JsonObject BackupSession(string id) {
+        var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
+        var (req, phones) = Backup.Request(s);
+        return StartJob("Backing up " + ((string)s["game"]?["name"] ?? "recording"), j => {
+            var r = (JsonObject)Encrypt(j, req);
+            Backup.Assign((string)r["id"], phones);
+            Sessions.Update(id, new JsonObject { ["rock"] = (string)r["id"] });
+            Post(new JsonObject { ["type"] = "rec", ["event"] = new JsonObject { ["type"] = "backedUp", ["id"] = id } });
+            return r;
+        });
+    }
+    void CopyWithProgress(Job j, string from, string to) {
+        if (Path.GetFullPath(from).Equals(Path.GetFullPath(to), StringComparison.OrdinalIgnoreCase)) throw new BedrockError("That's the recording itself - pick another place.");
+        long total = new FileInfo(from).Length, done = 0;
+        if (Store.FreeOn(Path.GetDirectoryName(to)) < total + 50_000_000) throw new BedrockError($"Not enough space there ({Fmt(total)} needed).");
+        var part = to + ".part";
+        try {
+            using (var a = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, FileOptions.SequentialScan))
+            using (var b = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20)) {
+                var buf = new byte[1 << 20]; int n;
+                while ((n = a.Read(buf)) > 0) { j.Cts.Token.ThrowIfCancellationRequested(); b.Write(buf, 0, n); done += n; Progress(j, "Copying", done, total); }
+            }
+            File.Move(part, to, true);
+        } catch { try { File.Delete(part); } catch { } throw; }
+    }
+
     JsonNode Encrypt(Job j, JsonObject m) {
         var ct = j.Cts.Token;
         var recipe = Store.Chain((string)m["chainId"]);
@@ -733,7 +781,7 @@ sealed partial class MainForm : Form {
         };
         if (single) meta["modified"] = File.GetLastWriteTime(sources[0]).ToString("s");
         else meta["files"] = items.Count(i => !i.Dir);
-        foreach (var k in new[] { "game", "markers", "analysis", "plainSha256" }) if (metaIn[k] != null) meta[k] = metaIn[k].DeepClone();
+        foreach (var k in new[] { "game", "markers", "analysis", "plainSha256", "autoKey", "session" }) if (metaIn[k] != null) meta[k] = metaIn[k].DeepClone();
         if (single && (bool?)metaIn["notarize"] == true) {
             var sha = (string)meta["plainSha256"];
             if (sha == null) { Progress(j, "Hashing the original", 0, size, true); sha = Game.Sha256File(sources[0], (d, t) => Progress(j, "Hashing the original", d, t), ct); meta["plainSha256"] = sha; }
@@ -864,6 +912,7 @@ sealed partial class MainForm : Form {
                 else throw new BedrockError(peek.Detached ? "NEEDCHAIN:This file was made with a detached chain - pick which .chain to use." : "NEEDCHAIN:This file needs the .chain that holds its secret - pick it.");
             }
             Progress(j, "Stretching the key", 0, 0, true);
+            if (string.IsNullOrEmpty((string)m["password"]) && expect != null && Backup.KeyFor(expect) is string bk) m["password"] = bk; // Bedrock's own recording backups
             var u = Rock.Unlock(peek, chain, Keys(m), s => Progress(j, s, 0, 0, true));
             var meta = (JsonObject)u.Meta.DeepClone();
             if (!body) return new JsonObject { ["meta"] = meta, ["chain"] = u.Header["chainInfo"]?.DeepClone(), ["size"] = u.Size };

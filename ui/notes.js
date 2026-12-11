@@ -35,7 +35,7 @@ function renderNotesSide(el) {
   for (const nt of S.notes) { let n = root; for (const p of (nt.folder || '').split('/').filter(Boolean)) n = n.kids[p] ||= { kids: {}, items: [] }; n.items.push(nt); }
   const node = (n, path) => Object.keys(n.kids).sort((a, b) => a.localeCompare(b)).map(k => {
     const p = path ? path + '/' + k : k; const c = n.kids[k]; const closed = S.tree.closed['n:' + p];
-    return `<div class="t-folder ${closed ? 'closed' : ''}" data-act="fold" data-arg="n:${esc(p)}" data-folder="${esc(p)}">${ic('chev', 'chev')}<span class="nm">${esc(k)}</span><span class="meta">${countItems(c) || ''}</span></div>
+    return `<div class="t-folder ${closed ? 'closed' : ''}" draggable="true" data-act="fold" data-arg="n:${esc(p)}" data-folder="${esc(p)}">${ic('chev', 'chev')}<span class="nm">${esc(k)}</span><span class="meta">${countItems(c) || ''}</span></div>
       <div class="t-kids ${closed ? 'closed' : ''}">${node(c, p)}${sortNotes(c.items).map(row).join('')}</div>`;
   }).join('');
   const tags = {}; for (const n of S.notes) for (const t of tagsOf(n)) tags[t] = (tags[t] || 0) + 1;
@@ -43,14 +43,61 @@ function renderNotesSide(el) {
   el.innerHTML = node(root, '') + sortNotes(root.items).map(row).join('')
     + (tagKeys.length ? `<div class="t-sec">Tags</div><div class="t-tags">${tagKeys.map(t => `<span class="t-tag" data-act="tagFilter" data-arg="${esc(t)}">#${esc(t)} <i>${tags[t]}</i></span>`).join('')}</div>` : '');
 }
-// drag notes onto folders
-document.addEventListener('dragstart', e => { const it = e.target.closest?.('.t-item[data-act="note"]'); if (it) { e.dataTransfer.setData('text/x-bedrock-note', it.dataset.arg); e.dataTransfer.effectAllowed = 'move'; } });
-document.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('text/x-bedrock-note') && e.target.closest('.t-folder,[data-folder-root]')) e.preventDefault(); }, true);
+// drag & drop in the notes list: notes and whole folders. Onto a folder = inside it (folders nest, like the >
+// arrows show), onto a note = into that note's folder, onto empty space = top level. Hovering a closed folder opens it.
+let dragNow = null, dragOpenT = null, dragOver = null;
+document.addEventListener('dragstart', e => {
+  if (S.sideMode !== 'notes' || !e.target.closest?.('#tree')) return;
+  const it = e.target.closest('.t-item[data-act="note"]'), fo = e.target.closest('.t-folder[data-folder]');
+  if (it) dragNow = { kind: 'note', id: it.dataset.arg }; else if (fo) dragNow = { kind: 'folder', id: fo.dataset.folder }; else return;
+  e.dataTransfer.setData('text/x-bedrock-' + dragNow.kind, dragNow.id); e.dataTransfer.effectAllowed = 'move';
+  setTimeout(() => dragNow && (it || fo).classList.add('dragging'));
+});
+function dropAt(e) { // -> { into: folder path, el: what to highlight } or null
+  if (!dragNow) return null;
+  const fo = e.target.closest('.t-folder[data-folder]'), it = e.target.closest('.t-item[data-act="note"]');
+  let into, el;
+  if (fo) { into = fo.dataset.folder; el = fo; }
+  else if (it) { into = noteById(it.dataset.arg)?.folder || ''; el = into ? $(`.t-folder[data-folder="${CSS.escape(into)}"]`) : null; }
+  else if (e.target.closest('#tree')) into = '';
+  else return null;
+  if (dragNow.kind === 'folder' && (into === dragNow.id || into.startsWith(dragNow.id + '/'))) return null; // not into itself
+  return { into, el };
+}
+function dragClear() { $$('.drop-in,.dragging').forEach(x => x.classList.remove('drop-in', 'dragging')); $('#tree')?.classList.remove('drop-root'); clearTimeout(dragOpenT); dragOver = null; }
+document.addEventListener('dragover', e => {
+  const t = dropAt(e);
+  $$('.drop-in').forEach(x => x !== t?.el && x.classList.remove('drop-in'));
+  $('#tree')?.classList.toggle('drop-root', !!t && t.into === '');
+  if (!t) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+  t.el?.classList.add('drop-in');
+  if (t.el && t.el !== dragOver) { // open a closed folder after a moment
+    dragOver = t.el; clearTimeout(dragOpenT);
+    if (t.el.classList.contains('closed')) dragOpenT = setTimeout(() => { S.tree.closed['n:' + t.into] = false; t.el.classList.remove('closed'); t.el.nextElementSibling?.classList.remove('closed'); }, 650);
+  }
+}, true);
+document.addEventListener('dragend', () => { dragNow = null; dragClear(); }, true);
 document.addEventListener('drop', async e => {
-  const id = e.dataTransfer.getData('text/x-bedrock-note'); if (!id) return;
-  const f = e.target.closest('.t-folder'); e.preventDefault(); e.stopImmediatePropagation();
-  const n = noteById(id); if (!n) return;
-  n.folder = f ? f.dataset.folder : ''; await persist(n); renderSide();
+  if (!dragNow) return;
+  const t = dropAt(e), d = dragNow; dragNow = null; dragClear();
+  e.preventDefault(); e.stopImmediatePropagation();
+  if (!t) return;
+  if (d.kind === 'note') {
+    const n = noteById(d.id); if (!n || (n.folder || '') === t.into) return;
+    n.folder = t.into; if (t.into) S.tree.closed['n:' + t.into] = false;
+    await persist(n); renderSide(); if (tab().arg === n.id) rerender();
+    return;
+  }
+  const old = d.id, np = (t.into ? t.into + '/' : '') + old.split('/').pop();
+  if (np === old) return;
+  const inside = S.notes.filter(n => (n.folder || '') === old || (n.folder || '').startsWith(old + '/'));
+  inside.forEach(n => n.folder = np + (n.folder || '').slice(old.length));
+  const moved = f => f === old || f.startsWith(old + '/') ? np + f.slice(old.length) : f;
+  await saveNotesSettings({ folders: [...new Set([...NS().folders.map(moved), np])] });
+  if (t.into) S.tree.closed['n:' + t.into] = false;
+  if (inside.length) await editAll(inside); else renderSide();
+  notice(`Moved "${old.split('/').pop()}" ${t.into ? 'into ' + t.into : 'to the top level'}`, 'good');
 }, true);
 
 Object.assign(ACT, {

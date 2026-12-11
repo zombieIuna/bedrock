@@ -29,6 +29,26 @@ struct SettingsView: View {
                     Text(m.links.isEmpty ? "Open Bedrock on your PC → Devices → Pair your iPhone, then scan the code." : "Notes stay in step on every PC. A note written on one reaches the others through this phone too.")
                 }
 
+                if let bs = m.state.backups, !bs.isEmpty {
+                    let list = bs.sorted { ($0.stored ?? .distantPast) > ($1.stored ?? .distantPast) }
+                    Section {
+                        ForEach(list) { b in
+                            ShareLink(item: Disk.backup(b.id)) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "lock.doc").foregroundStyle(Theme.accent2)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(b.name ?? String(b.id.prefix(16))).lineLimit(1)
+                                        Text("\(b.pc ?? "PC") · \(ByteCountFormatter.string(fromByteCount: b.size ?? 0, countStyle: .file))").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                        .onDelete { ix in for i in ix { m.deleteBackup(list[i]) } }
+                    } header: { Text("Recording backups on this iPhone") } footer: {
+                        Text("\(list.count) encrypted .rock file\(list.count == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: list.reduce(0) { $0 + ($1.size ?? 0) }, countStyle: .file)). Your PC sends recordings here when this phone has more room (it keeps 3 GB free). Each copy is checked against its hash. Tap one to save it to Files; only Bedrock with the backup password can open it.")
+                    }
+                }
+
                 Section {
                     Toggle(isOn: Binding(get: { m.state.faceID }, set: { on in setFaceID(on) })) { Label("Lock with Face ID", systemImage: "faceid") }
                     Button { m.locked = true } label: { Label("Lock now", systemImage: "lock") }.disabled(!m.state.faceID)

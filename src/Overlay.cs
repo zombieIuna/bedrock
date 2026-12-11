@@ -60,13 +60,19 @@ abstract class GlassWindow : Form {
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
-    [DllImport("user32.dll")] protected static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
+    [DllImport("user32.dll", SetLastError = true)] protected static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
+    [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint a);
     [StructLayout(LayoutKind.Sequential)] struct PT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct SZ { public int W, H; }
     [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
 
     protected readonly float S;              // DPI scale
-    protected float M => 18 * S;             // room around the card for its shadow
+    protected float M => Solid ? 0 : 18 * S;  // room around the card for its shadow
+    /// Private pieces (toasts, REC timer) are plain square windows with one opacity for the whole window: Windows
+    /// can't keep per-pixel-alpha windows out of captures (SetWindowDisplayAffinity fails on them), but can these.
+    protected virtual bool Solid => false;
+    [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     protected byte Opacity255 = 255;
     protected Point Pos;                      // top-left of the whole window (shadow included)
     protected readonly System.Windows.Forms.Timer Tick = new();
@@ -89,27 +95,38 @@ abstract class GlassWindow : Form {
     protected override void OnShown(EventArgs e) { base.OnShown(e); Render(); }
     protected override void OnFormClosed(FormClosedEventArgs e) { Tick.Dispose(); bmp?.Dispose(); base.OnFormClosed(e); }
     protected virtual void Step() { }
+    protected override void OnPaintBackground(PaintEventArgs e) { if (!Solid) base.OnPaintBackground(e); }
+    protected override void OnPaint(PaintEventArgs e) { if (Solid && bmp != null) e.Graphics.DrawImageUnscaled(bmp, 0, 0); }
     protected abstract Size Measure();
     protected abstract void Draw(Graphics g, RectangleF card);
 
-    Bitmap bmp;
+    Bitmap bmp; bool privOk;
     public void Render() {
         if (IsDisposed || !IsHandleCreated) return;
         var sz = Measure();
         if (bmp == null || bmp.Width != sz.Width || bmp.Height != sz.Height) { bmp?.Dispose(); bmp = new Bitmap(sz.Width, sz.Height, PixelFormat.Format32bppArgb); }
         using (var g = Graphics.FromImage(bmp)) {
-            g.Clear(Color.Transparent);
+            g.Clear(Solid ? Color.FromArgb(255, 26, 27, 30) : Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            // opaque background -> ClearType (sharpest); see-through -> grayscale anti-aliasing
+            g.TextRenderingHint = Solid ? TextRenderingHint.ClearTypeGridFit : TextRenderingHint.AntiAliasGridFit; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             var card = new RectangleF(MathF.Round(M), MathF.Round(M * 0.7f), MathF.Round(sz.Width - 2 * M), MathF.Round(sz.Height - M * 1.7f)); // whole pixels = sharp edges
-            Shadow(g, card, Radius(card));
+            if (!Solid) Shadow(g, card, Radius(card));
             Draw(g, card);
+        }
+        if (Solid) {
+            SetWindowPos(Handle, new IntPtr(-1), Pos.X, Pos.Y, sz.Width, sz.Height, 0x10 | 0x200); // topmost, no activate, keep z-order owner
+            SetLayeredWindowAttributes(Handle, 0, (byte)(Opacity255 * 232 / 255), 2); // translucent glass
+            using (var wg = CreateGraphics()) wg.DrawImageUnscaled(bmp, 0, 0);
+            if (!privOk) { EnsurePrivate(); privOk = GetWindowDisplayAffinity(Handle, out var af0) && af0 == 0x11; }
+            return;
         }
         var screen = GetDC(IntPtr.Zero); var mem = CreateCompatibleDC(screen);
         var hb = bmp.GetHbitmap(Color.FromArgb(0)); var old = SelectObject(mem, hb);
         var pos = new PT { X = Pos.X, Y = Pos.Y }; var size = new SZ { W = sz.Width, H = sz.Height }; var src = new PT();
         var bl = new BLEND { Op = 0, Flags = 0, Alpha = Opacity255, Format = 1 };
         UpdateLayeredWindow(Handle, screen, ref pos, ref size, mem, ref src, 0, ref bl, 2);
+        if (Private && !privOk) { EnsurePrivate(); privOk = GetWindowDisplayAffinity(Handle, out var af) && af == 0x11; }
         SelectObject(mem, old); DeleteObject(hb); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen);
     }
     protected virtual float Radius(RectangleF card) => 5 * S;
@@ -118,12 +135,23 @@ abstract class GlassWindow : Form {
 #if DEBUG
         if (Environment.GetEnvironmentVariable("BEDROCK_SHOW_PRIVATE") == "1") return;
 #endif
-        SetWindowDisplayAffinity(h, 0x11);
+        if (!SetWindowDisplayAffinity(h, 0x11)) Store.Log($"overlay: exclude from capture failed ({Marshal.GetLastWin32Error()})");
+    }
+    /// private windows (toasts, REC timer) re-check after being drawn: Windows only keeps the setting on a shown window
+    protected bool Private;
+    protected void EnsurePrivate() {
+        if (!Private || !IsHandleCreated) return;
+#if DEBUG
+        if (Environment.GetEnvironmentVariable("BEDROCK_SHOW_PRIVATE") == "1") return;
+#endif
+        if (GetWindowDisplayAffinity(Handle, out var a) && a == 0x11) return;
+        Hide(Handle);
     }
 
     // ---- drawing helpers ----
     protected static GraphicsPath Round(RectangleF r, float rad) {
         var p = new GraphicsPath(); float d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
+        if (d < 1) { p.AddRectangle(r); return p; }
         p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
         p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90); p.CloseFigure();
         return p;
@@ -350,6 +378,8 @@ sealed class VerifiedPanel : GlassWindow {
 /// stacks with others, fades out.
 sealed class Toast : GlassWindow {
     public enum Kind { Saved, Rec, Info, Warn }
+    protected override bool Solid => true;
+    protected override float Radius(RectangleF card) => 0;
     static readonly List<Toast> open = new();
     readonly string title, sub; readonly Kind kind;
     readonly DateTime born = DateTime.Now; readonly double life;
@@ -361,7 +391,7 @@ sealed class Toast : GlassWindow {
         fT = F(14, FontStyle.Bold); fS = F(12);
         Tick.Interval = 16; Tick.Start();
     }
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Hide(Handle); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Private = true; } // applied on first draw (a layered window isn't ready before)
     protected override Size Measure() => new((int)(344 * S + 2 * M), (int)(68 * S + M * 1.7f));
     protected override void Step() {
         var t = (DateTime.Now - born).TotalSeconds;
@@ -376,7 +406,7 @@ sealed class Toast : GlassWindow {
     }
     static double Ease(double x) => 1 - Math.Pow(1 - Math.Clamp(x, 0, 1), 3);
     protected override void Draw(Graphics g, RectangleF c) {
-        Card(g, c, 5 * S);
+        Card(g, c, 0);
         var col = kind switch { Kind.Saved => Ok, Kind.Rec => Rec, Kind.Warn => Warn, _ => Accent };
         var tile = new RectangleF(c.X + 14 * S, c.Y + (c.Height - 40 * S) / 2, 40 * S, 40 * S);
         if (kind == Kind.Info) LogoTile(g, tile);
@@ -410,14 +440,15 @@ sealed class Toast : GlassWindow {
 /// a small "● REC 00:12:34" pill for normal recordings - only you see it (excluded from capture)
 sealed class RecPill : GlassWindow {
     readonly DateTime since; readonly string label;
+    protected override bool Solid => true;
     public RecPill(DateTime since, string label) { this.since = since; this.label = label; Tick.Interval = 250; Tick.Start(); }
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Hide(Handle); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Private = true; } // applied on first draw (a layered window isn't ready before)
     protected override Size Measure() => new((int)(176 * S + 2 * M), (int)(34 * S + M * 1.7f));
-    protected override float Radius(RectangleF card) => 5 * S;
+    protected override float Radius(RectangleF card) => 0;
     protected override void Step() { var wa = Screen.PrimaryScreen.WorkingArea; var sz = Measure(); Pos = new Point((int)(wa.Right - sz.Width + M * 0.4f), (int)(wa.Top - M * 0.3f + 6 * S)); }
     protected override void OnShown(EventArgs e) { Step(); base.OnShown(e); }
     protected override void Draw(Graphics g, RectangleF c) {
-        Card(g, c, 5 * S);
+        Card(g, c, 0);
         var el = DateTime.Now - since; bool blink = (int)(el.TotalMilliseconds / 600) % 2 == 0;
         float cy = c.Y + c.Height / 2;
         Dot(g, Color.FromArgb(blink ? 255 : 110, Rec), c.X + 17 * S, cy, 4.5f * S);

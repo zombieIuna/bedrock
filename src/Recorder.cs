@@ -349,6 +349,10 @@ public static class Recorder {
             ["bedrock"] = "1.2", ["encoder"] = encoderCache ?? Encoder(), ["fps"] = (int?)Cfg["fps"] ?? 60,
         };
         if (meta != null) foreach (var (k, v) in meta) if (k is "title" or "description" or "username" or "usernameMode" or "tags" or "markers") s[k] = v?.DeepClone();
+        // which account played: the Roblox user id (it never changes, unlike names) turned into a keyed hash, so
+        // recordings group by account without the id itself being stored anywhere
+        var who = meta?["userId"]?.ToString() is string uid && uid.Length > 0 ? "id:" + uid : (string)s["username"] is string un && un.Length > 0 ? "name:" + un : null;
+        if (who != null) s["account"] = AccountKey((string)game?["platform"] ?? "", who);
         // a hashed username gets a random salt that stays in the vault: on its own the hash can't be checked against
         // a list of usernames, and you can still prove it later by sharing the name + salt
         if ((string)s["usernameMode"] == "hash" && !string.IsNullOrEmpty((string)s["username"])) {
@@ -394,6 +398,7 @@ public static class Recorder {
         var mode = (string)session["usernameMode"] ?? (string)Cfg["usernameMode"];
         var user = (string)session["username"];
         if (mode != "show") session.Remove("username");
+        else if (user != null && session["account"] != null) NameAccount((string)session["account"], user, false);
         if (mode != "hash") { session.Remove("usernameSha256"); session.Remove("usernameSalt"); }
         if (session["game"]?["placeId"] is JsonNode pid) session["game"]["placeIdSha256"] = Sha(pid.ToString());
         // a still frame for the list
@@ -410,7 +415,19 @@ public static class Recorder {
         return session;
     }
     /// metaSha256 covers the recorded facts; title/description/tags can be edited later without breaking it
-    static string Canon(JsonObject s) { var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock" }) c.Remove(k); return c.ToJsonString(); }
+    static string Canon(JsonObject s) { var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock", "account" }) c.Remove(k); return c.ToJsonString(); }
+    public static string AccountKey(string platform, string who) {
+        var c = Cfg; var k = (string)c["accountKey"];
+        if (k == null) { k = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)); c["accountKey"] = k; try { Store.SaveSettings(); } catch { } }
+        return Convert.ToHexString(HMACSHA256.HashData(Convert.FromHexString(k), Encoding.UTF8.GetBytes(platform.ToLowerInvariant() + "|" + who.Trim().ToLowerInvariant())))[..12].ToLowerInvariant();
+    }
+    /// a name for an account in your own lists (the username when you chose to show it, or one you typed)
+    public static void NameAccount(string key, string name, bool byUser) {
+        if (Cfg["accounts"] is not JsonObject a) { a = new JsonObject(); Cfg["accounts"] = a; }
+        if (!byUser && (bool?)a[key]?["custom"] == true) return;
+        if (string.IsNullOrWhiteSpace(name)) a.Remove(key); else a[key] = new JsonObject { ["name"] = name.Trim(), ["custom"] = byUser };
+        try { Store.SaveSettings(); } catch { }
+    }
     public static string UserHash(string user, string salt) => Sha(salt + ":" + user.Trim().ToLowerInvariant());
     // what goes in the shareable info file: no local paths (they contain the Windows account name), no salt
     static readonly string[] Private = { "usernameSalt", "file", "thumb" };
@@ -420,7 +437,7 @@ public static class Recorder {
         if (c["game"] is JsonObject g) g.Remove("icon");
         return c;
     }
-    public static void WriteInfo(JsonObject s) { var f = (string)s["file"]; if (File.Exists(f ?? "")) File.WriteAllText(Path.ChangeExtension(f, ".bedrock.json"), Public(s).ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })); }
+    public static void WriteInfo(JsonObject s) { var f = (string)s["file"]; var pub = Public(s); pub.Remove("account"); /* the file may be shared: don't link videos of one account */ if (File.Exists(f ?? "")) File.WriteAllText(Path.ChangeExtension(f, ".bedrock.json"), pub.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })); }
     public static string Sha(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
 }
 

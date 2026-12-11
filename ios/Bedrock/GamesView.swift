@@ -2,13 +2,13 @@ import SwiftUI
 
 // Game recordings from every linked PC: grouped by game, with their hashes and the verified-session app list.
 // The videos stay on the PCs; pictures come through the pinned link.
-struct GameGroup: Identifiable { let id: String; let list: [GameSession] }
+struct GameGroup: Identifiable { let id: String; let game: String; let account: String?; let list: [GameSession] }
 
 struct GamesView: View {
     @EnvironmentObject var m: AppModel
     @State private var query = ""
     var sessions: [GameSession] {
-        let all = (m.state.sessions ?? []).sorted { ($0.started ?? $0.created ?? "") > ($1.started ?? $1.created ?? "") }
+        let all = (m.state.sessions ?? []).sorted { ($0.started ?? $0.created ?? "") < ($1.started ?? $1.created ?? "") } // oldest first, like on the PC
         guard !query.isEmpty else { return all }
         let q = query.lowercased()
         return all.filter { s in
@@ -18,8 +18,14 @@ struct GamesView: View {
     }
     var groups: [GameGroup] {
         var order: [String] = []; var by: [String: [GameSession]] = [:]
-        for s in sessions { let k = s.game?.name ?? "Desktop"; if by[k] == nil { order.append(k) }; by[k, default: []].append(s) }
-        return order.map { GameGroup(id: $0, list: by[$0] ?? []) }
+        // one section per game and account (accounts are told apart by their keyed hash, so renames don't split them)
+        for s in sessions { let k = "\(s.game?.name ?? "Desktop")|\(s.account ?? "")"; if by[k] == nil { order.append(k) }; by[k, default: []].append(s) }
+        let named = order.sorted { $0.lowercased() < $1.lowercased() }
+        return named.map { k in
+            let list = by[k] ?? []; let acc = list.first?.account
+            let label = acc == nil ? nil : (list.first { $0.username != nil }?.username ?? "Account " + String(acc!.prefix(6)).uppercased())
+            return GameGroup(id: k, game: list.first?.game?.name ?? "Desktop", account: label, list: list)
+        }
     }
     var body: some View {
         NavigationStack {
@@ -32,7 +38,8 @@ struct GamesView: View {
                     } header: {
                         HStack(spacing: 8) {
                             GameIcon(universe: g.list.first?.game?.universeId, size: 22)
-                            Text(g.id)
+                            Text(g.game)
+                            if let a = g.account { Text("· \(a)").foregroundStyle(.secondary) }
                             Spacer()
                             Text("\(g.list.count) · \(timecode(g.list.reduce(0.0) { $0 + ($1.duration ?? 0) }))").font(.caption2)
                         }

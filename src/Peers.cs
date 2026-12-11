@@ -168,6 +168,41 @@ public static class Peers {
         }
         return outp;
     }
+    /// copies a recording from a linked PC to this one (streamed, resumable if it breaks off)
+    public static async Task Download(string peer, string id, string dest, Action<long, long> progress, CancellationToken ct) {
+        JsonObject p; lock (P) p = L.FirstOrDefault(x => (string)x["id"] == peer);
+        if (p == null) throw new BedrockError("That computer isn't linked any more.");
+        var part = dest + ".part"; Exception last = null;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            foreach (var (a, port) in Hosts(p)) {
+                try {
+                    long have = File.Exists(part) ? new FileInfo(part).Length : 0;
+                    var host = a.Contains(':') ? $"[{a}]" : a;
+                    var req = new HttpRequestMessage(HttpMethod.Get, $"https://{host}:{port}/api/video?id={Uri.EscapeDataString(id)}");
+                    req.Headers.Authorization = new("Bearer", (string)p["token"]);
+                    if (have > 0) req.Headers.Range = new(have, null);
+                    using var r = await Client((string)p["fp"]).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if ((int)r.StatusCode is 410 or 401 or 423) throw new BedrockError((string)(await r.Content.ReadFromJsonAsync<JsonNode>(ct))?["error"] ?? $"{p["name"]} refused ({(int)r.StatusCode}).");
+                    r.EnsureSuccessStatusCode();
+                    if ((int)r.StatusCode == 200) have = 0; // didn't resume: start over
+                    long total = have + (r.Content.Headers.ContentLength ?? 0);
+                    using (var src = await r.Content.ReadAsStreamAsync(ct))
+                    using (var f = new FileStream(part, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20)) {
+                        var buf = new byte[1 << 20]; int n;
+                        while ((n = await src.ReadAsync(buf, ct)) > 0) { await f.WriteAsync(buf.AsMemory(0, n), ct); have += n; progress(have, total); }
+                    }
+                    if (have < total) throw new IOException("The connection dropped.");
+                    File.Move(part, dest, true); p["lastHost"] = $"{a}:{port}";
+                    return;
+                } catch (BedrockError) { try { File.Delete(part); } catch { } throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { try { File.Delete(part); } catch { } throw; }
+                catch (Exception e) { last = e; }
+            }
+            await Task.Delay(1500, ct);
+        }
+        try { File.Delete(part); } catch { }
+        throw new BedrockError($"Couldn't download from {p["name"]}: {last?.Message}");
+    }
     public static async Task<string> Thumb(string peer, string id) {
         JsonObject p; lock (P) p = L.FirstOrDefault(x => (string)x["id"] == peer);
         if (p == null) return null;
