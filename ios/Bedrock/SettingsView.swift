@@ -15,7 +15,7 @@ struct SettingsView: View {
                                 .frame(width: 44, height: 44).background(RoundedRectangle(cornerRadius: 11).fill(Theme.accent.opacity(0.16)))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(l.pc).font(.headline)
-                                Text(m.syncError ?? (m.state.lastSync.map { "Synced " + RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "Not synced yet"))
+                                Text(m.syncError ?? (m.state.lastSync.map { Date().timeIntervalSince($0) < 30 ? "Synced just now" : "Synced " + RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "Not synced yet"))
                                     .font(.caption).foregroundStyle(m.syncError == nil ? Color.secondary : Theme.warn)
                             }
                         }
