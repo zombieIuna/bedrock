@@ -82,14 +82,25 @@ jobs:
           xcrun simctl ui "$UDID" appearance dark
           xcrun simctl install "$UDID" sim/Build/Products/Debug-iphonesimulator/Bedrock.app
           mkdir -p ../shots
-          shot() { xcrun simctl launch --terminate-running-process "$UDID" io.github.zombieiuna.bedrock -demo "$@"; sleep 7; xcrun simctl io "$UDID" screenshot "../shots/$1$2$3.png"; }
-          shot -tab 0
-          shot -tab 1
-          shot -tab 2
-          shot -tab 3
-          shot -note -tab 0
-          shot -note -read
-          shot -pair -tab 0
+          APP=io.github.zombieiuna.bedrock
+          shot() {
+            name=$1; shift
+            xcrun simctl terminate "$UDID" $APP 2>/dev/null || true
+            xcrun simctl launch --stdout="../shots/$name.out.txt" --stderr="../shots/$name.err.txt" "$UDID" $APP -demo "$@" || echo "launch failed" > "../shots/$name.launch.txt"
+            sleep 14
+            xcrun simctl io "$UDID" screenshot "../shots/$name.png"
+            (xcrun simctl spawn "$UDID" launchctl list | grep -i bedrock || echo "NOT RUNNING") > "../shots/$name.alive.txt"
+          }
+          shot 1-notes -tab 0
+          shot 2-rocks -tab 1
+          shot 3-verify -tab 2
+          shot 4-settings -tab 3
+          shot 5-note-edit -note -tab 0
+          shot 6-note-read -note -read
+          shot 7-pair -pair -tab 0
+          mkdir -p ../shots/crashes
+          cp ~/Library/Logs/DiagnosticReports/Bedrock* ../shots/crashes/ 2>/dev/null || true
+          ls -la ../shots ../shots/crashes
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -59,6 +59,16 @@ struct NotesView: View {
 
 struct NoteRow: View {
     let n: Note; let query: String
+    /// list preview without Markdown punctuation
+    static func preview(_ body: String) -> String {
+        var t = body
+        let rules: [(String, String)] = [
+            (#"(?m)^\s*#{1,6}\s+"#, ""), (#"(?m)^\s*[-*+]\s+\[[ xX]\]\s+"#, ""), (#"(?m)^\s*[-*+]\s+"#, ""),
+            (#"(?m)^\s*>\s?"#, ""), (#"\*\*|__|`"#, ""), (#"\[\[([^\]|]+)(\|[^\]]+)?\]\]"#, "$1"), (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),
+        ]
+        for (p, r) in rules { t = t.replacingOccurrences(of: p, with: r, options: .regularExpression) }
+        return t.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
@@ -67,7 +77,7 @@ struct NoteRow: View {
                 Spacer()
                 Text(ago(n.updated)).font(.caption).foregroundStyle(.secondary)
             }
-            Text((n.body ?? "").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces))
+            Text(NoteRow.preview(n.body ?? ""))
                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
             if let f = n.folder, !f.isEmpty { Label(f, systemImage: "folder").font(.caption2).foregroundStyle(.tertiary) }
         }.padding(.vertical, 2)
