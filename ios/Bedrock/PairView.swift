@@ -81,7 +81,7 @@ struct LinkAnimation: View {
                     if state == .flowing {
                         ForEach(0..<5) { i in
                             let p = (t + CGFloat(i) / 5).truncatingRemainder(dividingBy: 1)
-                            Circle().fill(Theme.accent).frame(width: 9, height: 9).offset(x: p * (g.size.width - 9)).opacity(sin(p * .pi))
+                            Circle().fill(Theme.accent).frame(width: 9, height: 9).offset(x: p * (g.size.width - 9)).opacity(Foundation.sin(Double(p) * Double.pi))
                         }
                     }
                     if state == .linked {
