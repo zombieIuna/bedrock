@@ -3,32 +3,31 @@ import LocalAuthentication
 
 struct SettingsView: View {
     @EnvironmentObject var m: AppModel
-    @State private var confirmUnpair = false
     @State private var confirmWipe = false
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    if let l = m.state.link {
-                        HStack(spacing: 12) {
-                            Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(Theme.accent2)
-                                .frame(width: 44, height: 44).background(RoundedRectangle(cornerRadius: 11).fill(Theme.accent.opacity(0.16)))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(l.pc).font(.headline)
-                                Text(m.syncError ?? (m.state.lastSync.map { Date().timeIntervalSince($0) < 30 ? "Synced just now" : "Synced " + RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "Not synced yet"))
-                                    .font(.caption).foregroundStyle(m.syncError == nil ? Color.secondary : Theme.warn)
+                    ForEach(m.links, id: \.fingerprint) { l in
+                        NavigationLink { PCDetail(l: l) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Theme.accent2)
+                                    .frame(width: 40, height: 40).background(RoundedRectangle(cornerRadius: 10).fill(Theme.accent.opacity(0.16)))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(l.pc).font(.headline)
+                                    Text(m.linkErrors[l.key] ?? (l.lastSync.map { Date().timeIntervalSince($0) < 30 ? "Synced just now" : "Synced " + RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "Not synced yet"))
+                                        .font(.caption).foregroundStyle(m.linkErrors[l.key] == nil ? Color.secondary : Theme.warn).lineLimit(2)
+                                }
                             }
                         }
-                        Button { Task { await m.sync() } } label: { Label(m.syncing ? "Syncing…" : "Sync now", systemImage: "arrow.triangle.2.circlepath") }.disabled(m.syncing)
-                        LabeledContent("Addresses", value: l.hosts.map { "\($0.a):\($0.p)" }.joined(separator: "\n")).font(.footnote)
-                        LabeledContent("PC certificate", value: String(l.fingerprint.prefix(16)) + "…").font(.system(.footnote, design: .monospaced))
-                        Button("Pair again") { m.showPair = true }
-                        Button("Unpair this phone", role: .destructive) { confirmUnpair = true }
-                    } else {
-                        Button { m.showPair = true } label: { Label("Pair with your PC", systemImage: "qrcode.viewfinder") }
-                        Text("Open Bedrock on your PC → Phone → Pair your iPhone, then scan the code.").font(.footnote).foregroundStyle(.secondary)
                     }
-                } header: { Text("PC") }
+                    if !m.links.isEmpty {
+                        Button { Task { await m.sync() } } label: { Label(m.syncing ? "Syncing…" : "Sync now", systemImage: "arrow.triangle.2.circlepath") }.disabled(m.syncing)
+                    }
+                    Button { m.showPair = true } label: { Label(m.links.isEmpty ? "Pair with your PC" : "Add another PC", systemImage: "qrcode.viewfinder") }
+                } header: { Text(m.links.count > 1 ? "PCs" : "PC") } footer: {
+                    Text(m.links.isEmpty ? "Open Bedrock on your PC → Devices → Pair your iPhone, then scan the code." : "Notes stay in step on every PC. A note written on one reaches the others through this phone too.")
+                }
 
                 Section {
                     Toggle(isOn: Binding(get: { m.state.faceID }, set: { on in setFaceID(on) })) { Label("Lock with Face ID", systemImage: "faceid") }
@@ -45,10 +44,9 @@ struct SettingsView: View {
 
                 Section {
                     Button("Erase everything on this phone", role: .destructive) { confirmWipe = true }
-                } footer: { Text("Bedrock 1.0 · notes \(m.notes.count) · rocks \(m.state.rocks.count)") }
+                } footer: { Text("Bedrock 1.1 · notes \(m.notes.count) · rocks \(m.state.rocks.count) · recordings \(m.state.sessions?.count ?? 0)") }
             }
             .navigationTitle("Settings")
-            .confirmationDialog("Unpair from \(m.state.link?.pc ?? "PC")?", isPresented: $confirmUnpair, titleVisibility: .visible) { Button("Unpair", role: .destructive) { Task { await m.unpair() } } } message: { Text("Notes stay on this phone. The PC forgets this phone too, so nothing is left behind.") }
             .confirmationDialog("Erase all Bedrock data on this phone?", isPresented: $confirmWipe, titleVisibility: .visible) { Button("Erase", role: .destructive) { Disk.wipe(); m.state = AppState() } } message: { Text("Notes that never synced to the PC are lost.") }
         }
     }
@@ -58,5 +56,25 @@ struct SettingsView: View {
         c.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: on ? "Turn on the Face ID lock" : "Turn off the Face ID lock") { ok, _ in
             DispatchQueue.main.async { if ok { m.state.faceID = on; m.save() } }
         }
+    }
+}
+
+struct PCDetail: View {
+    @EnvironmentObject var m: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let l: LinkInfo
+    @State private var confirm = false
+    var body: some View {
+        Form {
+            if let e = m.linkErrors[l.key] { Text(e).font(.footnote).foregroundStyle(Theme.warn) }
+            LabeledContent("Addresses", value: l.hosts.map { "\($0.a):\($0.p)" }.joined(separator: "\n")).font(.footnote)
+            LabeledContent("PC certificate", value: String(l.fingerprint.prefix(16)) + "…").font(.system(.footnote, design: .monospaced))
+            LabeledContent("Waiting to send", value: "\(l.pending?.count ?? 0) notes").font(.footnote)
+            Button("Unpair \(l.pc)", role: .destructive) { confirm = true }
+        }
+        .navigationTitle(l.pc)
+        .confirmationDialog("Unpair from \(l.pc)?", isPresented: $confirm, titleVisibility: .visible) {
+            Button("Unpair", role: .destructive) { Task { await m.unpair(l.key); dismiss() } }
+        } message: { Text("Notes stay on this phone. The PC forgets this phone too, so nothing is left behind.") }
     }
 }

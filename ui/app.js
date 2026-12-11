@@ -149,7 +149,7 @@ function shell() {
     <button class="rb" data-act="go" data-arg="lookup" data-tip="Look up a hash">${ic('hash')}</button>
     <button class="rb" data-act="go" data-arg="keys" data-tip="Keys, chains & randomness">${ic('key')}</button>
     <button class="rb" data-act="go" data-arg="clouds" data-tip="Clouds & drives">${ic('cloud')}</button>
-    <button class="rb" data-act="go" data-arg="phone" data-tip="Phone">${ic('phone')}</button>
+    <button class="rb" data-act="go" data-arg="phone" data-tip="Devices">${ic('phone')}</button>
     <div class="grow"></div>
     <button class="rb" data-act="lockNow" data-tip="Lock (Ctrl+L)">${ic('lock')}</button>
     <button class="rb" data-act="palette" data-tip="Commands (Ctrl+P)">${ic('search')}</button>

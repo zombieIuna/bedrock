@@ -15,8 +15,8 @@ struct RocksView: View {
             List {
                 ForEach(rocks) { r in NavigationLink { RockDetail(r: r) } label: { RockRow(r: r) } }
                 if rocks.isEmpty {
-                    ContentUnavailableView(m.state.link == nil ? "Not paired" : m.state.rocks.isEmpty ? "No rocks yet" : "Nothing matches", systemImage: "cube",
-                        description: Text(m.state.link == nil ? "Pair with Bedrock on your PC to see everything you've locked, with its hashes and share links." : "Rocks you lock on the PC show up here."))
+                    ContentUnavailableView(m.links.isEmpty ? "Not paired" : m.state.rocks.isEmpty ? "No rocks yet" : "Nothing matches", systemImage: "cube",
+                        description: Text(m.links.isEmpty ? "Pair with Bedrock on your PC to see everything you've locked, with its hashes and share links." : "Rocks you lock on the PC show up here."))
                         .listRowBackground(Color.clear)
                 }
             }

@@ -58,6 +58,38 @@ struct Rock: Codable, Identifiable, Hashable {
     var markers: [Marker]?
     var tsaTime: String?
     var places: [Place]?
+    var pc: String? // which PC it's on (set here)
+}
+
+// game recordings made by Bedrock on a PC: info and hashes travel, the video stays on the PC
+struct SessionGame: Codable, Hashable { var platform: String?; var name: String?; var fullName: String?; var placeId: Int64?; var universeId: Int64?; var creator: String?; var placeIdSha256: String?; var version: String? }
+struct ProcInfo: Codable, Hashable { var name: String?; var publisher: String?; var signed: Bool?; var windows: Bool? }
+struct ProcEvent: Codable, Hashable { var t: Double?; var event: String?; var name: String?; var publisher: String? }
+struct Integrity: Codable, Hashable { var snapshotSha256: String?; var snapshot: [ProcInfo]?; var events: [ProcEvent]? }
+struct GameSession: Codable, Identifiable, Hashable {
+    var id: String
+    var mode: String?
+    var title: String?
+    var description: String?
+    var game: SessionGame?
+    var username: String?
+    var usernameMode: String?
+    var usernameSha256: String?
+    var started: String?
+    var ended: String?
+    var created: String?
+    var duration: Double?
+    var size: Int64?
+    var sha256: String?
+    var metaSha256: String?
+    var encoder: String?
+    var fps: Int?
+    var file: String?
+    var integrity: Integrity?
+    var pc: String?    // set here: the PC it was recorded on
+    var pcKey: String?
+    var key: String { "\(pcKey ?? ""):\(id)" }
+    var modeName: String { mode == "prerecord" ? "Verified" : mode == "clip" ? "Clip" : mode == "detailed" ? "Session" : "Recording" }
 }
 
 struct LinkInfo: Codable, Equatable {
@@ -65,13 +97,20 @@ struct LinkInfo: Codable, Equatable {
     var hosts: [Host]
     var fingerprint: String
     var lastHost: String?
+    var lastPull: Int64?
+    var pending: [String]? // ids of notes this PC hasn't got yet
+    var lastSync: Date?
     struct Host: Codable, Equatable, Hashable { var a: String; var p: Int }
+    var key: String { String(fingerprint.prefix(16)) }
 }
 
 struct AppState: Codable {
     var notes: [Note] = []
     var rocks: [Rock] = []
-    var link: LinkInfo?
+    var link: LinkInfo? // older versions: one PC (moved into links on start)
+    var links: [LinkInfo]?
+    var sessions: [GameSession]?
+    var thumbs: [String: Data]?
     var lastPull: Int64 = 0
     var lastSync: Date?
     var faceID = false
@@ -89,6 +128,9 @@ enum Keychain {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "bedrock", kSecAttrAccount as String: k, kSecReturnData as String: true]
         var out: CFTypeRef?
         return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : nil
+    }
+    static func deleteAll() {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "bedrock"] as CFDictionary)
     }
     static func set(_ k: String, _ v: Data?) {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "bedrock", kSecAttrAccount as String: k]
@@ -125,6 +167,6 @@ enum Disk {
     }
     static func wipe() {
         try? FileManager.default.removeItem(at: url)
-        Keychain.set("vault", nil); Keychain.set("token", nil)
+        Keychain.deleteAll() // the vault key and every PC's token
     }
 }

@@ -102,6 +102,7 @@ jobs:
           shot 2-rocks -tab 1
           shot 3-verify -tab 2
           shot 4-settings -tab 3
+          shot 8-games -tab 4
           shot 5-note-edit -note -tab 0
           shot 6-note-read -note -read
           shot 7-pair -pair -tab 0

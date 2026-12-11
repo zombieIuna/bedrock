@@ -33,6 +33,7 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $m.tab) {
             NotesView().tabItem { Label("Notes", systemImage: "note.text") }.tag(0)
+            GamesView().tabItem { Label("Games", systemImage: "gamecontroller") }.tag(4)
             RocksView().tabItem { Label("Rocks", systemImage: "cube") }.tag(1)
             VerifyView().tabItem { Label("Verify", systemImage: "checkmark.seal") }.tag(2)
             SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
@@ -40,7 +41,7 @@ struct RootView: View {
         .sheet(isPresented: $m.showPair) { PairView(initial: m.pairRequest).environmentObject(m) }
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-pair") { m.showPair = true }
-            if m.state.link == nil && m.notes.isEmpty && !m.demo { m.showPair = true }
+            if m.links.isEmpty && m.notes.isEmpty && !m.demo { m.showPair = true }
         }
     }
 }

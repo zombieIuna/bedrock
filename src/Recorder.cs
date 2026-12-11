@@ -1,0 +1,466 @@
+// Medal-style recording. One GPU capture (FFmpeg ddagrab -> NVENC/AMF/QSV, x264 as a last resort) writes
+// 4-second fragmented-MP4 pieces. "Save last N minutes" stitches the newest pieces together (byte copy, no
+// re-encode, about a second); a recording appends pieces to its file as they finish, so it never needs twice
+// the disk space. Audio: Windows loopback (what you hear) + optional microphone, fed to FFmpeg through pipes.
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+
+namespace Bedrock;
+
+public static class Recorder {
+    public static Action<JsonObject> Event;
+    static readonly object gate = new();
+    static Process ff; static string capDir; static DateTime engineStart;
+    static AudioPump desk, mic;
+    static readonly List<Piece> pieces = new();       // finished pieces, oldest first
+    static Rec current;
+    static Thread watcher; static volatile bool stopping;
+    public static string LastError;
+
+    sealed class Piece { public string File; public double Start, Dur; public DateTime Wall; public long Size; }
+    sealed class Rec { public JsonObject Session; public string Path; public FileStream Out; public int NextPiece; public DateTime Started, Ended; public bool Wrote; }
+
+    public static JsonObject Cfg {
+        get {
+            var c = Store.Settings["rec"] as JsonObject;
+            if (c == null) { c = new JsonObject(); Store.Settings["rec"] = c; }
+            void D(string k, JsonNode v) { if (c[k] == null) c[k] = v; }
+            D("dir", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Bedrock"));
+            D("fps", 60); D("quality", 23); D("bufferMin", 5); D("buffer", false); D("desktopAudio", true); D("mic", false);
+            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8");
+            // the first defaults clashed with NVIDIA's overlay (Alt+F9 / Alt+F10)
+            if ((string)c["hkClip"] == "Alt+F10" && (string)c["hkRecord"] == "Alt+F9") { c["hkClip"] = "F8"; c["hkRecord"] = "Ctrl+F8"; c["hkPre"] = "Ctrl+Shift+F8"; }
+            D("usernameMode", "show"); D("lockAfter", false);
+            return c;
+        }
+    }
+    public static bool Running => ff != null && !ff.HasExited;
+
+    // FFmpeg lives in a job that is closed with Bedrock: if Bedrock ends in any way (crash, Task Manager), the
+    // capture ends too - nothing keeps recording in the background
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a, string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int cls, ref JobInfo info, int size);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct JobInfo { public long a, b; public uint LimitFlags; public UIntPtr c, d; public uint e; public UIntPtr f; public uint g, h; public ulong i, j, k, l, m, n; public UIntPtr o, p, q, r; } // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    static IntPtr job;
+    public static void Contain(Process p) {
+        try {
+            if (job == IntPtr.Zero) {
+                job = CreateJobObject(IntPtr.Zero, null);
+                var info = new JobInfo { LimitFlags = 0x2000 }; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if (!SetInformationJobObject(job, 9, ref info, System.Runtime.InteropServices.Marshal.SizeOf<JobInfo>())) Store.Log("job: kill-on-close not set");
+            }
+            AssignProcessToJobObject(job, p.Handle);
+        } catch (Exception e) { Store.Log("job: " + e.Message); }
+    }
+    public static bool Recording => current != null;
+
+    // ---------------- ffmpeg ----------------
+    static string ffmpegPath;
+    public static string FfMpeg {
+        get {
+            if (ffmpegPath != null && File.Exists(ffmpegPath)) return ffmpegPath;
+            var probe = Game.FfProbe;
+            if (probe != null) { var f = Path.Combine(Path.GetDirectoryName(probe), "ffmpeg.exe"); if (File.Exists(f)) return ffmpegPath = f; }
+            return null;
+        }
+    }
+    static string encoderCache;
+    /// first GPU encoder that actually works on this PC (a 1-frame test), cached
+    public static string Encoder() {
+        var pick = (string)Cfg["encoder"];
+        if (pick is not (null or "auto")) return pick;
+        if (encoderCache != null) return encoderCache;
+        foreach (var enc in new[] { "h264_nvenc", "h264_amf", "h264_qsv" }) {
+            try {
+                var p = Process.Start(new ProcessStartInfo(FfMpeg, $"-hide_banner -loglevel error -f lavfi -i color=black:s=256x144:d=0.1 -frames:v 1 -c:v {enc} -f null -") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true });
+                p.StandardError.ReadToEnd(); p.WaitForExit(15000);
+                if (p.ExitCode == 0) return encoderCache = enc;
+            } catch { }
+        }
+        return encoderCache = "libx264";
+    }
+
+    public static void EnsureEngine() {
+        lock (gate) {
+            if (Running) return;
+            if (FfMpeg == null) throw new BedrockError("FFmpeg isn't installed. Settings → Tools → Install FFmpeg.");
+            var c = Cfg;
+            capDir = Path.Combine(Store.TempDir, "capture", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            Directory.CreateDirectory(capDir);
+            pieces.Clear(); Total = 0; Dropped = 0;
+            int fps = (int?)c["fps"] ?? 60, q = (int?)c["quality"] ?? 23;
+            var enc = Encoder();
+            var args = new List<string> { "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", $"ddagrab=output_idx={(int?)c["monitor"] ?? 0}:framerate={fps}:draw_mouse=1" };
+            int ain = 0; var audioIns = new List<int>();
+            desk = mic = null;
+            if ((bool?)c["desktopAudio"] ?? true) {
+                desk = AudioPump.Start(true);
+                if (desk != null) { args.AddRange(new[] { "-thread_queue_size", "4096", "-f", desk.Fmt, "-ar", desk.Rate.ToString(), "-ac", desk.Channels.ToString(), "-i", desk.PipePath }); audioIns.Add(++ain); }
+            }
+            if ((bool?)c["mic"] ?? false) {
+                mic = AudioPump.Start(false);
+                if (mic != null) { args.AddRange(new[] { "-thread_queue_size", "4096", "-f", mic.Fmt, "-ar", mic.Rate.ToString(), "-ac", mic.Channels.ToString(), "-i", mic.PipePath }); audioIns.Add(++ain); }
+            }
+            args.AddRange(new[] { "-map", "0:v" });
+            if (audioIns.Count == 2) { args.AddRange(new[] { "-filter_complex", "[1:a]aresample=48000[a1];[2:a]aresample=48000,pan=stereo|c0=c0|c1=c0[a2];[a1][a2]amix=inputs=2:duration=longest:normalize=0[a]", "-map", "[a]" }); }
+            else if (audioIns.Count == 1) args.AddRange(new[] { "-map", "1:a" });
+            // NVENC/AMF take the GPU frames directly; QSV and x264 need them copied to system memory first
+            if (enc == "h264_nvenc") args.AddRange(new[] { "-c:v", enc, "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", q.ToString(), "-b:v", "0", "-maxrate", "40M", "-bufsize", "40M" });
+            else if (enc == "h264_amf") args.AddRange(new[] { "-c:v", enc, "-quality", "balanced", "-rc", "cqp", "-qp_i", q.ToString(), "-qp_p", (q + 2).ToString() });
+            else if (enc == "h264_qsv") args.AddRange(new[] { "-vf", "hwdownload,format=bgra,format=nv12", "-c:v", enc, "-global_quality", q.ToString() });
+            else args.AddRange(new[] { "-vf", "hwdownload,format=bgra,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", q.ToString() });
+            args.AddRange(new[] { "-g", (fps * 2).ToString() });
+            if (audioIns.Count > 0) args.AddRange(new[] { "-c:a", "aac", "-b:a", "160k" });
+            args.AddRange(new[] { "-f", "hls", "-hls_time", "4", "-hls_segment_type", "fmp4", "-hls_list_size", "0", "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_segment_filename", Path.Combine(capDir, "seg_%06d.m4s"), Path.Combine(capDir, "live.m3u8") });
+            var psi = new ProcessStartInfo(FfMpeg) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardInput = true, WorkingDirectory = capDir }; // init.mp4 lands in the working dir
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            engineStart = DateTime.Now;
+            ff = Process.Start(psi);
+            Contain(ff);
+            try { ff.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
+            var errBuf = new StringBuilder();
+            ff.ErrorDataReceived += (_, e) => { if (e.Data != null && errBuf.Length < 4000) errBuf.AppendLine(e.Data); };
+            ff.BeginErrorReadLine();
+            desk?.Go(); mic?.Go();
+            ff.EnableRaisingEvents = true;
+            ff.Exited += (_, _) => { if (!stopping) { LastError = errBuf.ToString().Trim(); Store.Log("recorder stopped: " + LastError); Event?.Invoke(new JsonObject { ["type"] = "recError", ["error"] = LastError.Length > 0 ? LastError : "The capture stopped." }); } };
+            stopping = false;
+            watcher = new Thread(Watch) { IsBackground = true, Priority = ThreadPriority.BelowNormal }; watcher.Start();
+            Event?.Invoke(new JsonObject { ["type"] = "recState" });
+        }
+    }
+
+    public static void StopEngine() {
+        lock (gate) {
+            if (!Running) return;
+            stopping = true;
+            try { ff.StandardInput.Write('q'); ff.StandardInput.Flush(); } catch { }
+            if (!ff.WaitForExit(6000)) try { ff.Kill(); } catch { }
+            ff = null;
+            desk?.Dispose(); mic?.Dispose(); desk = mic = null;
+        }
+        Thread.Sleep(300);
+        lock (gate) { try { if (capDir != null) Directory.Delete(capDir, true); } catch { } pieces.Clear(); }
+        Event?.Invoke(new JsonObject { ["type"] = "recState" });
+    }
+
+    // ---------------- the piece list (read from the live playlist) ----------------
+    static void Watch() {
+        var pl = Path.Combine(capDir, "live.m3u8");
+        while (!stopping && Running) {
+            Thread.Sleep(500);
+            try { Scan(pl); Trim(); Append(); } catch (Exception e) { Store.Log("recorder watch: " + e.Message); }
+        }
+        try { Scan(pl); Append(); } catch { }
+    }
+    static void Scan(string pl) {
+        if (!File.Exists(pl)) return;
+        string[] lines;
+        using (var fs = new FileStream(pl, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var r = new StreamReader(fs)) lines = r.ReadToEnd().Split('\n');
+        double t = 0, dur = 0; int idx = 0;
+        lock (gate) {
+            foreach (var raw in lines) {
+                var l = raw.Trim();
+                if (l.StartsWith("#EXTINF:")) dur = double.Parse(l[8..].TrimEnd(','), System.Globalization.CultureInfo.InvariantCulture);
+                else if (l.EndsWith(".m4s")) {
+                    if (idx >= Total) {
+                        var f = Path.Combine(capDir, l);
+                        pieces.Add(new Piece { File = f, Start = t, Dur = dur, Wall = engineStart.AddSeconds(t), Size = File.Exists(f) ? new FileInfo(f).Length : 0 });
+                        Total++;
+                    }
+                    t += dur; idx++;
+                }
+            }
+        }
+    }
+    static int Total;   // pieces ever seen (including deleted ones)
+    static int Dropped; // pieces deleted from the front
+    static void Trim() {
+        // keep the replay window; a running recording holds on to what it hasn't copied yet
+        double keep = ((int?)Cfg["bufferMin"] ?? 5) * 60 + 8;
+        lock (gate) {
+            while (pieces.Count > 2) {
+                var p = pieces[0];
+                var age = (DateTime.Now - p.Wall).TotalSeconds - p.Dur;
+                bool heldByRec = current != null && current.NextPiece <= Dropped;
+                if (age < keep || heldByRec) break;
+                try { File.Delete(p.File); } catch { }
+                pieces.RemoveAt(0); Dropped++;
+            }
+        }
+    }
+    static void Append() {
+        lock (gate) {
+            var r = current; if (r == null) return;
+            while (r.NextPiece < Dropped + pieces.Count) {
+                var p = pieces[r.NextPiece - Dropped];
+                if (!r.Wrote) { r.Wrote = true; r.Session["started"] = p.Wall.ToString("o"); } // when the video's first frame was taken
+                r.Ended = p.Wall.AddSeconds(p.Dur);
+                using (var src = new FileStream(p.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) src.CopyTo(r.Out);
+                r.Out.Flush();
+                r.NextPiece++;
+            }
+        }
+    }
+
+    // ---------------- clips ("save the last N minutes") ----------------
+    public static JsonObject SaveClip(double minutes, JsonObject game, JsonObject meta = null) {
+        if (!Running) throw new BedrockError("The replay buffer isn't on.");
+        var asked = DateTime.Now;
+        // wait for the piece that contains "now" to be finished (max ~5 s)
+        for (int i = 0; i < 60; i++) { lock (gate) { if (pieces.Count > 0 && pieces[^1].Wall.AddSeconds(pieces[^1].Dur) >= asked.AddSeconds(-0.5)) break; } Thread.Sleep(100); }
+        List<Piece> take;
+        lock (gate) take = pieces.Where(p => p.Wall.AddSeconds(p.Dur) >= asked.AddMinutes(-minutes)).ToList();
+        if (take.Count == 0) throw new BedrockError("Nothing in the buffer yet.");
+        var session = NewSession("clip", game, meta);
+        var path = OutPath(session, "Clip");
+        var part = path + ".part";
+        try {
+            using var o = new FileStream(part, FileMode.CreateNew);
+            using (var init = File.OpenRead(Path.Combine(capDir, "init.mp4"))) init.CopyTo(o);
+            foreach (var p in take) using (var s = new FileStream(p.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) s.CopyTo(o);
+        } catch { try { File.Delete(part); } catch { } throw; }
+        Rewrap(part, path);
+        session["started"] = take[0].Wall.ToString("o"); session["ended"] = take[^1].Wall.AddSeconds(take[^1].Dur).ToString("o");
+        session["duration"] = Math.Round(take.Sum(p => p.Dur), 1);
+        return Finish(session, path);
+    }
+
+    // ---------------- recordings ----------------
+    /// the session a recording is about to get (so the verified panel can show its code before it starts)
+    public static JsonObject Preview(string mode, JsonObject game, JsonObject meta) => NewSession(mode, game, meta);
+
+    public static JsonObject Start(string mode, JsonObject game, JsonObject meta, JsonObject preset = null, bool nextPiece = false) {
+        EnsureEngine();
+        // the capture's header piece appears within a second of starting
+        for (int i = 0; i < 80 && !File.Exists(Path.Combine(capDir, "init.mp4")); i++) Thread.Sleep(100);
+        if (!File.Exists(Path.Combine(capDir, "init.mp4"))) throw new BedrockError("The capture didn't start. " + (LastError ?? ""));
+        lock (gate) {
+            if (current != null) throw new BedrockError("Already recording.");
+            var session = preset ?? NewSession(mode, game, meta);
+            var path = OutPath(session, mode == "prerecord" ? "Verified" : mode == "detailed" ? "Session" : "Recording");
+            var r = new Rec { Session = session, Path = path, Started = DateTime.Now, Out = new FileStream(path + ".part", FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20) };
+            using (var init = File.OpenRead(Path.Combine(capDir, "init.mp4"))) init.CopyTo(r.Out);
+            // normally from the piece in progress right now (so the last seconds are kept); for a verified recording
+            // from the next one, which starts after the panel is on screen
+            r.NextPiece = Dropped + pieces.Count + (nextPiece ? 1 : 0);
+            current = r;
+            session["started"] = DateTime.Now.ToString("o");
+        }
+        Event?.Invoke(new JsonObject { ["type"] = "recState" });
+        return (JsonObject)current.Session.DeepClone();
+    }
+
+    public static JsonObject Stop(JsonObject extra = null) {
+        Rec r;
+        lock (gate) { r = current; if (r == null) throw new BedrockError("Not recording."); }
+        var stopAt = DateTime.Now;
+        for (int i = 0; i < 70; i++) { lock (gate) { if (pieces.Count > 0 && pieces[^1].Wall.AddSeconds(pieces[^1].Dur) >= stopAt.AddSeconds(-0.5)) break; } Thread.Sleep(100); }
+        Append();
+        lock (gate) { current = null; r.Out.Dispose(); }
+        r.Session["ended"] = (r.Wrote ? r.Ended : stopAt).ToString("o");
+        r.Session["duration"] = Math.Round((stopAt - r.Started).TotalSeconds, 1);
+        if (extra != null) foreach (var (k, v) in extra) r.Session[k] = v?.DeepClone();
+        if (!((bool?)Cfg["buffer"] ?? false)) StopEngine();
+        Event?.Invoke(new JsonObject { ["type"] = "recState", ["finishing"] = true });
+        Rewrap(r.Path + ".part", r.Path);
+        return Finish(r.Session, r.Path);
+    }
+
+    /// the game in front right now: Roblox (from its log), Minecraft (window title), else the app's product name
+    public static JsonObject GuessGame() {
+        if (Roblox.IsRunning()) { var r = Roblox.Current(); if (r["name"] != null) { var g = new JsonObject(); foreach (var k in new[] { "platform", "name", "fullName", "placeId", "universeId", "rootPlaceId", "creator", "icon", "iconUrl" }) if (r[k] != null) g[k] = r[k].DeepClone(); return g; } }
+        try {
+            var h = GetForegroundWindow(); GetWindowThreadProcessId(h, out var pid);
+            using var p = Process.GetProcessById(pid);
+            var title = p.MainWindowTitle ?? "";
+            if (p.ProcessName is "javaw" or "java" && title.StartsWith("Minecraft")) { var m = Regex.Match(title, @"(\d+\.\d+(\.\d+)?)"); return new JsonObject { ["platform"] = "Minecraft", ["name"] = "Minecraft", ["version"] = m.Success ? m.Value : null }; }
+            if (p.ProcessName is not ("explorer" or "Bedrock" or "msedgewebview2")) { var prod = p.MainModule?.FileVersionInfo.ProductName; if (!string.IsNullOrWhiteSpace(prod)) return new JsonObject { ["name"] = prod.Trim(), ["exe"] = p.ProcessName + ".exe" }; }
+        } catch { }
+        return new JsonObject { ["name"] = "Desktop" };
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+
+    public static JsonObject State() {
+        lock (gate) {
+            return new JsonObject {
+                ["running"] = Running, ["recording"] = current != null, ["buffer"] = (bool?)Cfg["buffer"] ?? false,
+                ["mode"] = (string)current?.Session["mode"], ["since"] = current?.Started.ToString("o"),
+                ["bufferSec"] = Math.Round(pieces.Sum(p => p.Dur)), ["bufferBytes"] = pieces.Sum(p => p.Size),
+                ["recBytes"] = current?.Out.Length ?? 0, ["encoder"] = encoderCache, ["ffmpeg"] = FfMpeg != null, ["error"] = LastError,
+                ["session"] = current?.Session.DeepClone(),
+            };
+        }
+    }
+
+    /// stitched pieces -> a normal MP4 that starts at 0:00, knows its length and seeks instantly (stream copy,
+    /// no re-encode). Needs room for a second copy for a moment; without it the stitched file is kept as is.
+    static void Rewrap(string part, string final) {
+        long size = new FileInfo(part).Length;
+        if (Store.FreeOn(final) > size + size / 20 + (512L << 20)) {
+            try {
+                var p = Process.Start(new ProcessStartInfo(FfMpeg, $"-hide_banner -loglevel error -y -i \"{part}\" -map 0 -c copy -movflags +faststart \"{final}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true });
+                Contain(p);
+                var err = p.StandardError.ReadToEndAsync(); p.WaitForExit();
+                if (p.ExitCode == 0 && File.Exists(final) && new FileInfo(final).Length > size / 2) { File.Delete(part); return; }
+                Store.Log("rewrap failed: " + err.Result);
+                try { File.Delete(final); } catch { }
+            } catch (Exception e) { Store.Log("rewrap: " + e.Message); }
+        }
+        File.Move(part, final);
+    }
+
+    // ---------------- sessions ----------------
+    static JsonObject NewSession(string mode, JsonObject game, JsonObject meta) {
+        var s = new JsonObject {
+            ["id"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(), ["mode"] = mode,
+            ["created"] = DateTime.Now.ToString("o"), ["game"] = game?.DeepClone(),
+            ["bedrock"] = "1.2", ["encoder"] = encoderCache ?? Encoder(), ["fps"] = (int?)Cfg["fps"] ?? 60,
+        };
+        if (meta != null) foreach (var (k, v) in meta) if (k is "title" or "description" or "username" or "usernameMode" or "tags" or "markers") s[k] = v?.DeepClone();
+        // a hashed username gets a random salt that stays in the vault: on its own the hash can't be checked against
+        // a list of usernames, and you can still prove it later by sharing the name + salt
+        if ((string)s["usernameMode"] == "hash" && !string.IsNullOrEmpty((string)s["username"])) {
+            s["usernameSalt"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            s["usernameSha256"] = UserHash((string)s["username"], (string)s["usernameSalt"]);
+        }
+        return s;
+    }
+    static string Safe(string s) { var bad = Path.GetInvalidFileNameChars(); var o = new string((s ?? "").Select(c => bad.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.'); return o.Length == 0 ? "Other" : o.Length > 60 ? o[..60] : o; }
+    static string OutPath(JsonObject s, string kind) {
+        var game = (string)s["game"]?["name"] ?? "Desktop";
+        var dir = Path.Combine((string)Cfg["dir"], Safe(game));
+        Directory.CreateDirectory(dir);
+        var p = Path.Combine(dir, $"{DateTime.Now:yyyy-MM-dd HH-mm-ss} {kind}.mp4");
+        return p;
+    }
+    static JsonObject Finish(JsonObject session, string path) {
+        session["file"] = path;
+        try {
+            var pr = Process.Start(new ProcessStartInfo(Game.FfProbe, $"-v error -show_entries format=duration -of csv=p=0 \"{path}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+            var o = pr.StandardOutput.ReadToEnd().Trim(); pr.WaitForExit(15000);
+            if (double.TryParse(o, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d)) session["duration"] = Math.Round(d, 1);
+        } catch { }
+        session["size"] = new FileInfo(path).Length;
+        using (var f = File.OpenRead(path)) session["sha256"] = Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
+        // username: shown, hashed or left out - as chosen
+        var mode = (string)session["usernameMode"] ?? (string)Cfg["usernameMode"];
+        var user = (string)session["username"];
+        if (mode != "show") session.Remove("username");
+        if (mode != "hash") { session.Remove("usernameSha256"); session.Remove("usernameSalt"); }
+        if (session["game"]?["placeId"] is JsonNode pid) session["game"]["placeIdSha256"] = Sha(pid.ToString());
+        // a still frame for the list
+        try {
+            var thumb = Path.ChangeExtension(path, ".jpg");
+            var p = Process.Start(new ProcessStartInfo(FfMpeg, $"-hide_banner -loglevel error -y -ss 2 -i \"{path}\" -frames:v 1 -vf scale=480:-2 \"{thumb}\"") { UseShellExecute = false, CreateNoWindow = true });
+            p.WaitForExit(15000); if (File.Exists(thumb)) session["thumb"] = thumb;
+        } catch { }
+        // the plain, shareable info file next to the video (everything here is what you chose to include)
+        session["metaSha256"] = Sha(Canon(session));
+        WriteInfo(session);
+        Sessions.Add(session);
+        Event?.Invoke(new JsonObject { ["type"] = "recSaved", ["session"] = session.DeepClone() });
+        return session;
+    }
+    /// metaSha256 covers the recorded facts; title/description/tags can be edited later without breaking it
+    static string Canon(JsonObject s) { var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock" }) c.Remove(k); return c.ToJsonString(); }
+    public static string UserHash(string user, string salt) => Sha(salt + ":" + user.Trim().ToLowerInvariant());
+    // what goes in the shareable info file: no local paths (they contain the Windows account name), no salt
+    static readonly string[] Private = { "usernameSalt", "file", "thumb" };
+    public static JsonObject Public(JsonObject s) {
+        var c = (JsonObject)s.DeepClone(); foreach (var k in Private) c.Remove(k);
+        c["file"] = Path.GetFileName((string)s["file"] ?? ""); if (s["thumb"] != null) c["thumb"] = Path.GetFileName((string)s["thumb"]);
+        if (c["game"] is JsonObject g) g.Remove("icon");
+        return c;
+    }
+    public static void WriteInfo(JsonObject s) { var f = (string)s["file"]; if (File.Exists(f ?? "")) File.WriteAllText(Path.ChangeExtension(f, ".bedrock.json"), Public(s).ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })); }
+    public static string Sha(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
+}
+
+/// sessions list, sealed in the vault
+public static class Sessions {
+    static readonly string P = Path.Combine(Store.Dir, "sessions.bin");
+    static List<JsonObject> list;
+    static List<JsonObject> L => list ??= (Vault.ReadJson(P, "sessions") as JsonArray)?.OfType<JsonObject>().Select(x => (JsonObject)x.DeepClone()).ToList() ?? new();
+    public static JsonArray All() { lock (P) return new JsonArray(L.Where(s => File.Exists((string)s["file"] ?? "")).Select(s => (JsonNode)s.DeepClone()).ToArray()); }
+    static readonly List<JsonObject> pending = new(); // recorded while Bedrock was locked
+    public static void Add(JsonObject s) { lock (P) { if (!Vault.Unlocked) { pending.Add((JsonObject)s.DeepClone()); return; } L.Insert(0, (JsonObject)s.DeepClone()); Save(); } }
+    public static void Flush() { lock (P) { if (pending.Count == 0 || !Vault.Unlocked) return; foreach (var s in pending) L.Insert(0, s); pending.Clear(); Save(); } }
+    public static void Update(string id, JsonObject fields) {
+        lock (P) {
+            var s = L.FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Session not found.");
+            foreach (var (k, v) in fields) if (k is "title" or "description" or "tags" or "markers" or "rock") s[k] = v?.DeepClone();
+            Save();
+            Recorder.WriteInfo(s);
+        }
+    }
+    public static void Delete(string id, bool files) {
+        lock (P) {
+            var s = L.FirstOrDefault(x => (string)x["id"] == id); if (s == null) return;
+            if (files) foreach (var f in new[] { (string)s["file"], (string)s["thumb"], Path.ChangeExtension((string)s["file"] ?? "x", ".bedrock.json") }) try { if (f != null && File.Exists(f)) File.Delete(f); } catch { }
+            L.Remove(s); Save();
+        }
+    }
+    public static void Unload() { list = null; }
+    static void Save() => Vault.WriteJson(P, new JsonArray(L.Select(x => (JsonNode)x.DeepClone()).ToArray()), "sessions");
+}
+
+/// Windows audio -> FFmpeg pipe, with silence filled in (loopback delivers nothing while nothing plays,
+/// which would otherwise make the audio drift)
+sealed class AudioPump : IDisposable {
+    public string PipePath, Fmt; public int Rate, Channels;
+    NamedPipeServerStream pipe; IWaveIn cap; readonly ConcurrentQueue<byte[]> q = new();
+    Thread writer; volatile bool done; int bytesPerFrame;
+
+    public static AudioPump Start(bool loopback) {
+        try {
+            var a = new AudioPump();
+            if (loopback) a.cap = new WasapiLoopbackCapture();
+            else {
+                var en = new MMDeviceEnumerator();
+                if (!en.HasDefaultAudioEndpoint(DataFlow.Capture, Role.Communications)) return null;
+                a.cap = new WasapiCapture(en.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications));
+            }
+            var wf = a.cap.WaveFormat;
+            // shared-mode WASAPI is almost always 32-bit float; 16/24-bit integer devices work too
+            a.Fmt = wf.BitsPerSample switch { 32 => wf.Encoding == WaveFormatEncoding.Pcm ? "s32le" : "f32le", 24 => "s24le", 16 => "s16le", _ => null };
+            if (a.Fmt == null) { a.cap.Dispose(); return null; }
+            a.Rate = wf.SampleRate; a.Channels = wf.Channels; a.bytesPerFrame = wf.BlockAlign;
+            a.PipePath = @"\\.\pipe\bedrock-audio-" + Guid.NewGuid().ToString("n")[..10];
+            a.pipe = new NamedPipeServerStream(a.PipePath[9..], PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 1 << 20);
+            a.cap.DataAvailable += (_, e) => { if (e.BytesRecorded > 0) a.q.Enqueue(e.Buffer.AsSpan(0, e.BytesRecorded).ToArray()); };
+            return a;
+        } catch (Exception e) { Store.Log("audio: " + e.Message); return null; }
+    }
+    public void Go() {
+        writer = new Thread(() => {
+            try {
+                pipe.WaitForConnection();
+                cap.StartRecording();
+                var sw = Stopwatch.StartNew(); long frames = 0; var zero = new byte[bytesPerFrame * 960];
+                while (!done) {
+                    while (q.TryDequeue(out var b)) { pipe.Write(b); frames += b.Length / bytesPerFrame; }
+                    long expected = (long)(sw.Elapsed.TotalSeconds * Rate);
+                    if (expected - frames > Rate / 20) { // more than 50 ms behind and nothing to send: silence
+                        long n = Math.Min(expected - frames - Rate / 100, zero.Length / bytesPerFrame);
+                        if (n > 0) { pipe.Write(zero, 0, (int)n * bytesPerFrame); frames += n; }
+                    }
+                    Thread.Sleep(5);
+                }
+            } catch (IOException) { } catch (Exception e) { Store.Log("audio pump: " + e.Message); }
+        }) { IsBackground = true, Priority = ThreadPriority.AboveNormal };
+        writer.Start();
+    }
+    public void Dispose() { done = true; try { cap?.StopRecording(); } catch { } try { cap?.Dispose(); } catch { } try { pipe?.Dispose(); } catch { } }
+}

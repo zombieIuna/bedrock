@@ -87,7 +87,7 @@ struct NoteRow: View {
 struct SyncBadge: View {
     @EnvironmentObject var m: AppModel
     var body: some View {
-        if m.state.link == nil {
+        if m.links.isEmpty {
             Button { m.showPair = true } label: { Label("Pair", systemImage: "link") .font(.footnote) }
         } else if m.syncing {
             ProgressView().controlSize(.small)

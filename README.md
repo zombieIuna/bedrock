@@ -13,14 +13,26 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
 - **Clouds**: Google Drive, MEGA, OneDrive, Dropbox, Proton Drive, B2, S3/R2, WebDAV, SFTP, USB drives (via rclone).
   One encryption pass streams to all of them with no local copy. You choose whether to update old copies or keep
   timestamped versions. Share links are rated for what they leak (a Drive link shows your Gmail).
-- **Game recordings**: cut/edit detection (picture and sound jumping together), game and version detection
+- **Recording (Medal-style)**: GPU capture (Desktop Duplication + NVENC/AMF/Quick Sync, CPU fallback) with game
+  and PC sound. A replay buffer keeps the last 1–10 minutes and **F8** saves it as a clip; **Ctrl+F8** starts and
+  stops a fast recording that needs no input. Roblox is detected from the client's own log (place id, universe,
+  account), with the game's name and icon from Roblox's public API. Every video gets a SHA-256, an info file with
+  its own hash, the place id hashed, and the username shown, hidden or hashed with a private salt.
+- **Verified pre-record** (**Ctrl+Shift+F8**): start before opening the game. The first frame of the video already
+  shows a Bedrock panel with a live clock, the session code, the account and every running program (name and
+  publisher only, no paths, PIDs or memory), plus everything that starts or stops while you play. It shrinks to a
+  corner badge once the game is up, so any cut shows as a clock jump.
+- **Game recording checks**: cut/edit detection (picture and sound jumping together), game and version detection
   (Minecraft/Prism, Roblox), your own timestamps and notes, and an optional RFC 3161 trusted timestamp.
 - **Notes**: Obsidian-style live preview (Markdown renders as you type, marks show only on the line you're on),
   `/` commands, `#tag` and `[[note]]` suggestions, right-click menus, folders, tags, backlinks, tasks and instant
   search. Built-in plugins (Outline, Daily notes, Templates, Callouts, Focus mode), switchable in Settings; Bedrock
   never runs downloaded plugin code. Import from Notesnook, Notion, Obsidian, or text and HTML files. Encrypted on disk.
-- **iPhone app**: notes (synced both ways), every rock with its hashes and share links, and on-device SHA-256
-  checks. Pairs with one QR scan.
+- **More devices**: pair as many iPhones as you like, link PCs to each other with the same pairing link, and let
+  one iPhone follow several PCs. Notes stay in step everywhere (newest edit wins, deletions travel), and every device
+  sees every recording's info, hashes and thumbnail; videos stay on the PC that recorded them.
+- **iPhone app**: notes (synced both ways), game recordings with their hashes and verified-session app lists, every
+  rock with its hashes and share links, and on-device SHA-256 checks. Pairs with one QR scan.
 
 ## Security model (honest version)
 
@@ -30,6 +42,8 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
 | Everything Bedrock stores on the PC | One random 256-bit vault key, AES-256-GCM. The key is wrapped by Windows (DPAPI) or by your app password (Argon2id). Cloud logins use rclone's own config encryption with a vault-derived password. |
 | Bedrock while running (Windows) | Process DACLs, so other programs, even ones running as you, can't read or write its memory or its WebView2 helpers. DLL loading is limited to system and app folders, AppInit/global-hook injection is off, the window can be excluded from screen capture, and the data folder is readable by you only. **An administrator or kernel-level code can still get in**; nothing in user mode can stop that. |
 | Phone link | TLS with the PC's certificate pinned from the QR code (no CA involved), a one-time pairing code, and a random per-phone token (only its hash is stored). The phone races every path (home Wi-Fi, mesh VPN such as Tailscale, an internet route such as a playit.gg tunnel or forwarded port) and keeps the first that answers, so it works with a VPN on either side, both or neither; a VPN or relay in between sees only ciphertext. Anonymous visitors get no answer, pairing exists only while a QR is on screen, and failed requests are slowed and banned. Unpairing on the phone also revokes it on the PC. |
+| Recordings | The info file next to a video has no local paths (they'd show your Windows account name) and no username salt. The pre-record panel lists program names and publishers only. Toasts are excluded from capture; the verified panel is deliberately in the video. FFmpeg runs in a job object, so if Bedrock ends for any reason the capture ends too. |
+| Other PCs | The same pinned TLS, one-time code and per-device token as phones. Either PC can unlink and both forget each other. |
 | WebView2 debug back doors | On start (before anything is decrypted) Bedrock checks for policies or environment variables that add `--remote-debugging-port` to WebView2 apps, which would let any local program read the page. It clears the environment ones and offers a one-click, Bedrock-only fix for the policy. Release builds have no debug switch. |
 | iPhone | The iOS sandbox, plus an AES-GCM sealed store whose key is in the Keychain (this device only, never backed up). Data Protection *Complete* keeps it unreadable while the phone is locked. Optional Face ID lock, and a privacy cover in the app switcher. |
 
@@ -57,7 +71,7 @@ your Apple ID.
 1. In SideStore: **Sources → +** and add
    `https://github.com/zombieIuna/bedrock/releases/download/ios-latest/apps.json`
    (or download `Bedrock.ipa` from the **ios-latest** release and open it with SideStore).
-2. On the PC: **Phone → Pair your iPhone**. On the iPhone: open Bedrock → **Scan** (the Camera app works too).
+2. On the PC: **Devices → Pair your iPhone**. On the iPhone: open Bedrock → **Scan** (the Camera app works too).
 
 Free Apple IDs allow 3 sideloaded apps (SideStore counts as one), and SideStore refreshes them every 7 days.
 
@@ -66,7 +80,8 @@ To build yourself on a Mac: `brew install xcodegen && cd ios && xcodegen generat
 ## Layout
 
 ```
-src/        C# app (WinForms + WebView2): Gost.cs, Rock.cs (format), Vault.cs, Harden.cs, Sync.cs, Cloud.cs, Game.cs ...
+src/        C# app (WinForms + WebView2): Gost.cs, Rock.cs (format), Vault.cs, Harden.cs, Sync.cs, Peers.cs (PC-to-PC),
+            Recorder.cs (capture, replay buffer, sessions), Roblox.cs, Overlay.cs (verified panel, toasts, hotkeys) ...
 ui/         the PC interface (plain HTML/CSS/JS); ui/vendor = marked, DOMPurify, turndown (licenses inside)
 ios/        SwiftUI iPhone app (XcodeGen project.yml)
 tests/      crypto self-test harness (dotnet run -c Release -- bench)

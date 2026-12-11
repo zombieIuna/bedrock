@@ -471,8 +471,11 @@ function syncEvent(ev) {
   } else if (ev.type === 'unpaired') {
     notice(`${ev.device} unpaired itself`);
     call('syncState').then(s => { S.sync = s; if (tab().view === 'phone') rerender(); });
+  } else if (ev.type === 'peers') {
+    call('peers').then(p => { S.peers = p; if (tab()?.view === 'phone') rerender(); });
   } else if (ev.type === 'notes') {
-    call('notes').then(n => { const cur = tab().view === 'note' && document.activeElement?.id === 'note-ed'; S.notes = n; renderSide(); if (!cur && tab().view === 'note') rerender(); });
+    if (ev.from) notice(`Notes updated from ${ev.from}`);
+    call('notes').then(n => { const cur = tab()?.view === 'note' && document.activeElement?.closest?.('.cm-host'); S.notes = n; renderSide(); if (!cur && tab().view === 'note') rerender(); });
   } else if (ev.type === 'seen' && tab().view === 'phone') {
     const el = $('#link-anim'); el?.classList.add('ping'); setTimeout(() => el?.classList.remove('ping'), 900);
   }
@@ -488,16 +491,17 @@ function vpnNotice(net, set) {
   return '';
 }
 VIEWS.phone = {
-  title: 'Phone',
+  title: 'Devices',
   render(t) {
     const st = S.sync || {}; const set = st.settings || {}; const f = t.f;
+    if (!S.peers) { S.peers = []; call('peers').then(p => { S.peers = p; if (tab() === t) rerender(); }); }
     f.host ??= set.host || ''; f.port ??= set.port || 47615; f.extPort ??= set.extPort || ''; f.localPort ??= set.localPort || '';
-    const devs = st.devices || [];
+    const all = st.devices || []; const devs = all.filter(d => d.kind !== 'pc'); const pcs = all.filter(d => d.kind === 'pc');
     const state = pairing?.paired ? 'done' : pairing ? 'wait' : devs.length ? 'linked' : 'idle';
     return `<div class="page">
-      <div class="crumbs">${ic('phone')}Phone</div>
-      <h1 class="title">Phone</h1>
-      <p class="muted">The Bedrock iPhone app keeps your notes in sync, shows every rock, its hashes and share links, and checks files against the index. The link is end-to-end encrypted and pinned to this PC: the QR code carries this PC's certificate fingerprint, so nothing else can pose as it, not even on public Wi-Fi.</p>
+      <div class="crumbs">${ic('phone')}Devices</div>
+      <h1 class="title">Devices</h1>
+      <p class="muted">Link as many phones and computers as you like - notes stay in step on all of them and every device sees every recording's info and hashes. The Bedrock iPhone app keeps your notes in sync, shows every rock, its hashes and share links, and checks files against the index. The link is end-to-end encrypted and pinned to this PC: the QR code carries this PC's certificate fingerprint, so nothing else can pose as it, not even on public Wi-Fi.</p>
       <div class="link-stage ${state}" id="link-anim">
         <div class="dev pc">${ic('drive')}<span>This PC</span></div>
         <div class="wire"><i></i><i></i><i></i><i></i><i></i><b class="lockbadge">${ic('lock')}</b></div>
@@ -510,11 +514,20 @@ VIEWS.phone = {
             <div class="lbl">1. Open Bedrock on the iPhone → Scan</div>
             <p class="small muted">The iPhone Camera works too: it offers to open the code in Bedrock. Code works once, until ${esc(pairing.until)}.</p>
             <div class="lbl">2. That's it</div>
-            <p class="small muted">The phone tries ${pairing.hosts.map(h => `<span class="mono">${esc(h.a)}:${h.p}</span>`).join(', ')} in that order.</p>
+            <p class="small muted"><b>Another computer?</b> Copy the pairing link below and paste it on that PC under Devices → Link a computer.</p>
+            <p class="small muted">The device tries ${pairing.hosts.map(h => `<span class="mono">${esc(h.a)}:${h.p}</span>`).join(', ')} in that order.</p>
             <div class="btns"><button class="btn sm" data-act="copy" data-copy="${esc(pairing.link)}" data-what="Pairing link copied - paste it in the app if the camera can't scan">${ic('copy')}Copy pairing link</button><button class="btn sm ghost" data-act="pairNew">${ic('refresh')}New code</button><button class="btn sm ghost" data-act="pairCancel">Cancel</button></div>
           </div></div>` : `<div class="btns"><button class="btn primary big" data-act="pairNew">${ic('phone')}${devs.length ? 'Pair another phone' : 'Pair your iPhone'}</button>${st.running ? '' : `<button class="btn" data-act="syncOn">Turn the link on</button>`}</div>`}
-      <h2>Paired phones</h2>
+      <h2>Phones</h2>
       ${devs.length ? `<div class="list">${devs.map(d => `<div class="row static">${ic('phone')}<div class="grow"><div class="t">${esc(d.name)}</div><div class="s">paired ${when(d.paired)} · last seen ${when(d.lastSeen)}</div></div><button class="btn sm danger" data-act="devForget" data-arg="${esc(d.id)}">Remove</button></div>`).join('')}</div>` : '<p class="muted small">None yet.</p>'}
+      <h2>Computers</h2>
+      <div class="list">
+        ${S.peers.map(p => `<div class="row static">${ic('drive')}<div class="grow"><div class="t">${esc(p.name)} <span class="faint small">this PC links to it</span></div><div class="s">${p.error ? `<span style="color:var(--warn)">${esc(p.error)}</span>` : p.lastSync ? 'in sync · ' + when(p.lastSync) : 'not synced yet'}</div></div><button class="btn sm" data-act="peerSync">${ic('refresh')}Sync</button><button class="btn sm danger" data-act="peerRemove" data-arg="${esc(p.id)}">Remove</button></div>`).join('')}
+        ${pcs.map(d => `<div class="row static">${ic('drive')}<div class="grow"><div class="t">${esc(d.name)} <span class="faint small">links to this PC</span></div><div class="s">paired ${when(d.paired)} · last seen ${when(d.lastSeen)}</div></div><button class="btn sm danger" data-act="devForget" data-arg="${esc(d.id)}">Remove</button></div>`).join('')}
+        ${S.peers.length || pcs.length ? '' : '<p class="muted small">None yet.</p>'}
+      </div>
+      <div class="inrow" style="margin-top:10px"><input class="in mono" data-m="peerLink" value="${esc(f.peerLink || '')}" placeholder="Paste a pairing link from another PC (bedrock://pair?…)"><button class="btn" data-act="peerAdd">${ic('link')}Link a computer</button></div>
+      <p class="small faint">On the other PC: Devices → ${esc('Pair your iPhone')} → Copy pairing link. Same encryption and pinning as phones. Videos stay where they were recorded; their info and hashes show up here.</p>
       <h2>How it connects</h2>
       <div class="flow-steps">
         <div><b>1</b><span>Pair once by scanning the QR. The code works once and expires in 10 minutes.</span></div>
@@ -552,7 +565,10 @@ Object.assign(ACT, {
   linkOn: async () => { S.sync = await call('syncSettings', { enabled: !S.sync?.running }); rerender(); },
   syncSave: async () => { const f = F(); S.sync = await call('syncSettings', { port: +f.port || 47615, host: (f.host || '').trim().replace(/^https?:\/\//, '').replace(/:\d+$/, ''), extPort: +f.extPort || 0, localPort: +f.localPort || 0 }); f.test = null; notice('Saved', 'good'); rerender(); },
   routeTest: async () => { const f = F(); f.test = { ok: false, why: 'Testing…' }; rerender(); f.test = await call('routeTest'); rerender(); },
-  devForget: async id => { if (!await confirmBox('Remove this phone?', 'It can\'t connect any more until you pair it again. Notes already on it stay there.', 'Remove', true)) return; S.sync = await call('deviceForget', { id }); rerender(); },
+  devForget: async id => { if (!await confirmBox('Remove this device?', 'It can\'t connect any more until you pair it again. Notes already on it stay there.', 'Remove', true)) return; S.sync = await call('deviceForget', { id }); rerender(); },
+  peerAdd: async () => { const f = F(); const l = (f.peerLink || '').trim(); if (!l.startsWith('bedrock://pair')) throw new Error('Paste the pairing link from the other PC (it starts with bedrock://pair).'); notice('Linking…'); S.peers = await call('peerAdd', { link: l }); f.peerLink = ''; notice('Computer linked - syncing notes', 'good'); rerender(); },
+  peerRemove: async id => { if (!await confirmBox('Unlink this computer?', 'Both PCs forget each other. Notes already synced stay on both.', 'Unlink', true)) return; S.peers = await call('peerRemove', { id }); rerender(); },
+  peerSync: async () => { notice('Syncing…'); S.peers = await call('peerSync'); rerender(); },
 });
 
 // keys page: chains live here now

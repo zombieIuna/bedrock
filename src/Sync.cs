@@ -25,7 +25,7 @@ public static class Sync {
 
     // Windows' TLS engine needs a persisted key, so the private key is a non-exportable CNG key owned by your
     // account ("Bedrock.PhoneLink"); the certificate itself lives in the vault.
-    const string KeyName = "Bedrock.PhoneLink";
+    static readonly string KeyName = "Bedrock.PhoneLink" + Store.Profile;
     static X509Certificate2 Cert() {
         if (cert != null) return cert;
         bool fresh = !CngKey.Exists(KeyName);
@@ -235,7 +235,7 @@ public static class Sync {
             }
             pairCode = null;
             var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-            var dev = new JsonObject { ["id"] = Guid.NewGuid().ToString("n")[..12], ["name"] = Trim((string)m["device"], 60) ?? "iPhone", ["hash"] = Hash(token), ["paired"] = DateTime.Now.ToString("s"), ["lastSeen"] = DateTime.Now.ToString("s"), ["from"] = from };
+            var dev = new JsonObject { ["id"] = Guid.NewGuid().ToString("n")[..12], ["name"] = Trim((string)m["device"], 60) ?? "iPhone", ["kind"] = (string)m["kind"] == "pc" ? "pc" : "phone", ["hash"] = Hash(token), ["paired"] = DateTime.Now.ToString("s"), ["lastSeen"] = DateTime.Now.ToString("s"), ["from"] = from };
             Store.Devices.Add(dev); Store.SaveDevices();
             Event?.Invoke(new JsonObject { ["type"] = "paired", ["device"] = (string)dev["name"] });
             return (200, new JsonObject { ["token"] = token, ["pc"] = Environment.MachineName, ["device"] = (string)dev["id"] });
@@ -264,22 +264,45 @@ public static class Sync {
                 return (200, new JsonObject { ["now"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ["notes"] = new JsonArray(Store.Notes.Values.Where(n => ((long?)n["updated"] ?? 0) > since).Select(n => (JsonNode)n.DeepClone()).ToArray()) });
             }
             case "/api/notes" when method == "POST": {
-                var arr = JsonNode.Parse(body) as JsonArray ?? new JsonArray();
-                var saved = new JsonArray(); var kept = new JsonArray();
-                foreach (var n in arr.OfType<JsonObject>()) {
-                    var id = (string)n["id"]; if (string.IsNullOrEmpty(id) || id.Length > 64) continue;
-                    long up = (long?)n["updated"] ?? 0;
-                    if (Store.Notes.TryGetValue(id, out var cur) && ((long?)cur["updated"] ?? 0) >= up) { kept.Add(id); continue; }
-                    var clean = new JsonObject { ["id"] = id, ["updated"] = up };
-                    if ((bool?)n["deleted"] == true) clean["deleted"] = true;
-                    else foreach (var k in new[] { "title", "body", "tags", "folder", "created", "pinned" }) if (n[k] != null) clean[k] = n[k].DeepClone();
-                    Store.SaveNote(clean); saved.Add(id);
-                }
-                if (saved.Count > 0) Event?.Invoke(new JsonObject { ["type"] = "notes", ["count"] = saved.Count });
-                return (200, new JsonObject { ["saved"] = saved, ["kept"] = kept });
+                var r = MergeNotes(JsonNode.Parse(body) as JsonArray ?? new JsonArray());
+                if (r.saved > 0) Event?.Invoke(new JsonObject { ["type"] = "notes", ["count"] = r.saved });
+                return (200, new JsonObject { ["saved"] = r.savedIds, ["kept"] = r.keptIds });
+            }
+            // recordings: their info and hashes (no file paths); the videos stay on this PC
+            case "/api/sessions":
+                return (200, new JsonArray(Sessions.All().OfType<JsonObject>().Select(x => (JsonNode)Recorder.Public(x)).ToArray()));
+            case "/api/thumb": {
+                var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == q["id"]);
+                var f = (string)s?["thumb"];
+                // a paired device asking for a missing picture isn't guessing: answer empty instead of 404 (which counts toward a ban)
+                return (200, f != null && File.Exists(f) ? new JsonObject { ["jpg"] = Convert.ToBase64String(File.ReadAllBytes(f)) } : new JsonObject());
+            }
+            case "/api/gameicon": { // a Roblox game icon, cached on this PC (so the phone never asks Roblox itself), made small
+                var f = long.TryParse(q["id"], out var u) ? Path.Combine(Store.Dir, "thumbs", $"roblox-{u}.png") : null;
+                if (f == null || !File.Exists(f)) return (200, new JsonObject());
+                using var src = System.Drawing.Image.FromFile(f);
+                using var bmp = new System.Drawing.Bitmap(128, 128);
+                using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; g.DrawImage(src, 0, 0, 128, 128); }
+                using var ms = new MemoryStream(); bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                return (200, new JsonObject { ["png"] = Convert.ToBase64String(ms.ToArray()) });
             }
         }
         return (404, null);
+    }
+
+    /// newest edit wins; deleted notes stay as tombstones so every device deletes them
+    public static (int saved, JsonArray savedIds, JsonArray keptIds) MergeNotes(JsonArray arr) {
+        var saved = new JsonArray(); var kept = new JsonArray();
+        foreach (var n in arr.OfType<JsonObject>()) {
+            var id = (string)n["id"]; if (string.IsNullOrEmpty(id) || id.Length > 64 || id.Any(c => !char.IsLetterOrDigit(c) && c != '-')) continue;
+            long up = (long?)n["updated"] ?? 0;
+            if (Store.Notes.TryGetValue(id, out var cur) && ((long?)cur["updated"] ?? 0) >= up) { kept.Add(id); continue; }
+            var clean = new JsonObject { ["id"] = id, ["updated"] = up };
+            if ((bool?)n["deleted"] == true) clean["deleted"] = true;
+            else foreach (var k in new[] { "title", "body", "tags", "folder", "created", "pinned" }) if (n[k] != null) clean[k] = n[k].DeepClone();
+            Store.SaveNote(clean); saved.Add(id);
+        }
+        return (saved.Count, saved, kept);
     }
 
     static string Trim(string s, int n) => s == null ? null : s.Length > n ? s[..n] : s;
@@ -301,6 +324,6 @@ public static class Sync {
         };
     }
 
-    public static JsonArray DeviceList() => new(Store.Devices.Select(d => (JsonNode)new JsonObject { ["id"] = (string)d["id"], ["name"] = (string)d["name"], ["paired"] = (string)d["paired"], ["lastSeen"] = (string)d["lastSeen"] }).ToArray());
+    public static JsonArray DeviceList() => new(Store.Devices.Select(d => (JsonNode)new JsonObject { ["id"] = (string)d["id"], ["name"] = (string)d["name"], ["kind"] = (string)d["kind"] ?? "phone", ["paired"] = (string)d["paired"], ["lastSeen"] = (string)d["lastSeen"] }).ToArray());
     public static void Forget(string id) { Store.Devices.RemoveAll(d => (string)d["id"] == id); Store.SaveDevices(); }
 }

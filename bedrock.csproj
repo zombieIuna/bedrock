@@ -20,6 +20,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    <PackageReference Include="NAudio.Core" Version="3.3.0" />
+    <PackageReference Include="NAudio.Wasapi" Version="3.3.0" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
   </ItemGroup>
   <ItemGroup>
@@ -27,6 +29,7 @@
     <None Remove="tests\**;ios\**" />
     <None Include="ui\**" LinkBase="ui" CopyToPublishDirectory="PreserveNewest" />
     <None Include="assets\bedrock.ico" CopyToOutputDirectory="PreserveNewest" Link="bedrock.ico" />
+    <None Include="assets\pickaxe-64.png" CopyToOutputDirectory="PreserveNewest" Link="pickaxe-64.png" />
     <None Include="data\words.txt" CopyToOutputDirectory="PreserveNewest" Link="words.txt" />
   </ItemGroup>
 </Project>

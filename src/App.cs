@@ -12,7 +12,7 @@ using Microsoft.Win32;
 namespace Bedrock;
 
 static class Program {
-    const string PipeName = "Bedrock.Open";
+    static readonly string PipeName = "Bedrock.Open" + Store.Profile;
 
     [STAThread]
     static int Main(string[] args) {
@@ -23,7 +23,7 @@ static class Program {
         if (args.Length > 0 && args[0] == "--register") { Assoc.Register(); return 0; }
         Harden.Early();
         string path = args.FirstOrDefault(a => !a.StartsWith("--"));
-        using var mutex = new Mutex(true, @"Local\Bedrock.App", out bool first);
+        using var mutex = new Mutex(true, @"Local\Bedrock.App" + Store.Profile, out bool first);
         if (!first) {
             try { using var c = new NamedPipeClientStream(".", PipeName, PipeDirection.Out); c.Connect(1500); var b = Encoding.UTF8.GetBytes(path ?? ""); c.Write(b); } catch { }
             return 0;
@@ -104,6 +104,7 @@ sealed partial class MainForm : Form {
         var m = new N.MARGINS { l = 1, r = 1, t = 1, b = 1 }; N.DwmExtendFrameIntoClientArea(Handle, ref m);
     }
     protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0312) { var id = (int)m.WParam; Task.Run(() => HotKey(id)); return; }
         if (m.Msg == 0x83 && m.WParam != IntPtr.Zero) {
             if (WindowState == FormWindowState.Maximized) {
                 var p = Marshal.PtrToStructure<N.NCCALCSIZE_PARAMS>(m.LParam);
@@ -163,7 +164,23 @@ sealed partial class MainForm : Form {
         Harden.CaptureShield(Handle, (bool?)Store.Boot()["captureShield"] ?? true);
         Vault.Locked += () => { Store.Unload(); Post(new JsonObject { ["type"] = "locked" }); };
         Sync.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
+        Peers.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
+        Recorder.Event = e => {
+            Post(new JsonObject { ["type"] = "rec", ["event"] = e });
+            if ((string)e["type"] == "recSaved") { var ses = (JsonObject)e["session"]; Toast.Show(this, (string)ses["mode"] == "clip" ? "Clip saved" : "Recording saved", $"{ses["game"]?["name"] ?? "Desktop"} · {ses["duration"]} s"); }
+            if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"]);
+            BeginInvoke(UpdateTray);
+        };
+        MapMedia();
+        if (Vault.Unlocked) BeginInvoke(() => { RegisterKeys(); if ((bool?)Recorder.Cfg["buffer"] == true) Task.Run(() => { try { Recorder.EnsureEngine(); } catch (Exception ex) { Store.Log("buffer: " + ex.Message); } }); });
         Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock && Vault.Unlocked && ((bool?)Store.Settings["lockWithWindows"] ?? true) && Vault.HasPassword) Vault.Lock(); };
+        FormClosing += (_, e) => {
+            // keep recording / the replay buffer going in the tray when the window is closed
+            if (!quitting && e.CloseReason == CloseReason.UserClosing && Recorder.Running) { e.Cancel = true; Hide(); UpdateTray(); Toast.Show(this, "Bedrock keeps recording in the tray", "Right-click the tray icon to stop or quit."); return; }
+            try { if (Recorder.Recording) Recorder.Stop(); } catch { }
+            Recorder.StopEngine();
+            if (tray != null) tray.Visible = false;
+        };
         FormClosing += (_, _) => { try { if ((bool?)Store.Settings["clearTempOnExit"] ?? true) { var d = Path.Combine(Store.TempDir, "out"); if (Directory.Exists(d)) Directory.Delete(d, true); } } catch { } };
         var st = core.Settings;
         st.AreDefaultContextMenusEnabled = false; st.IsStatusBarEnabled = false; st.IsZoomControlEnabled = false;
@@ -176,6 +193,71 @@ sealed partial class MainForm : Form {
         core.NewWindowRequested += (_, e) => { e.Handled = true; Open(e.Uri); };
         core.NavigationStarting += (_, e) => { if (!e.Uri.StartsWith("https://bedrock.app/")) { e.Cancel = true; Open(e.Uri); } };
         core.Navigate("https://bedrock.app/index.html");
+    }
+
+    // ---------- recording glue ----------
+    bool quitting; NotifyIcon tray; VerifiedPanel panel;
+    void UpdateTray() {
+        if (!Recorder.Running) { if (tray != null) tray.Visible = false; return; }
+        if (tray == null) {
+            tray = new NotifyIcon { Icon = Icon, Text = "Bedrock" };
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Open Bedrock", null, (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
+            menu.Items.Add("Save clip", null, (_, _) => Task.Run(() => HotKey(1)));
+            menu.Items.Add("Start / stop recording", null, (_, _) => Task.Run(() => HotKey(2)));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Quit", null, (_, _) => { quitting = true; Close(); });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
+        }
+        tray.Text = Recorder.Recording ? "Bedrock - recording" : "Bedrock - replay buffer on";
+        tray.Visible = true;
+    }
+    JsonObject hkState = new();
+    void RegisterKeys() { hkState = Hotkeys.Register(Handle, Recorder.Cfg); }
+    void MapMedia() {
+        try {
+            var dir = (string)Recorder.Cfg["dir"]; Directory.CreateDirectory(dir);
+            core?.SetVirtualHostNameToFolderMapping("media.bedrock", dir, CoreWebView2HostResourceAccessKind.Allow);
+            var th = Path.Combine(Store.Dir, "thumbs"); Directory.CreateDirectory(th);
+            core?.SetVirtualHostNameToFolderMapping("thumbs.bedrock", th, CoreWebView2HostResourceAccessKind.Allow);
+        } catch (Exception e) { Store.Log("media map: " + e.Message); }
+    }
+    void HotKey(int id) {
+        try {
+            if (!Vault.Unlocked) { Toast.Show(this, "Bedrock is locked", "Unlock it to record."); return; }
+            var c = Recorder.Cfg;
+            if (id == 1) { if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record."); return; } Toast.Show(this, "Saving clip…", $"last {c["bufferMin"]} min"); Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()); }
+            else if (id == 2) { if (Recorder.Recording) StopRec(); else { StartRec("fast", Recorder.GuessGame(), AutoMeta()); Toast.Show(this, "Recording", "Fast record · Alt+F9 again to stop"); } }
+            else if (id == 3) { if (Recorder.Recording) StopRec(); else { var g = (Store.Settings["rec"]["lastGame"] as JsonObject) ?? Recorder.GuessGame(); StartRec("prerecord", g, AutoMeta()); } }
+        } catch (Exception e) { Toast.Show(this, "Recording", e.Message); }
+    }
+    JsonObject AutoMeta() {
+        var c = Recorder.Cfg; var m = new JsonObject { ["usernameMode"] = (string)c["usernameMode"] };
+        { var r = Roblox.Current(); var u = (string)r["username"] ?? (string)c["username"]; if (u != null) m["username"] = u; } // dropped at the end unless "show"
+        return m;
+    }
+    JsonObject StartRec(string mode, JsonObject game, JsonObject meta) {
+        if (mode != "prerecord") { var r = Recorder.Start(mode, game, meta); BeginInvoke(UpdateTray); return r; }
+        // verified: the panel goes up first and the recording starts on the next 4-second piece, so the very first
+        // frame of the video already shows it
+        if (game != null) { Store.Settings["rec"]["lastGame"] = game.DeepClone(); Store.SaveSettings(); }
+        var exe = (string)game?["platform"] == "Roblox" ? "RobloxPlayerBeta.exe" : (string)game?["exe"] ?? "";
+        var shown = Recorder.Preview(mode, game, meta);
+        Invoke(() => { panel?.Close(); panel = new VerifiedPanel(shown, exe); panel.Show(); });
+        try {
+            var s = Recorder.Start(mode, game, meta, shown, nextPiece: true);
+            BeginInvoke(UpdateTray);
+            return s;
+        } catch { Invoke(() => { panel?.Close(); panel = null; }); throw; }
+    }
+    JsonObject StopRec() {
+        // the panel stays on screen until the last frame is written
+        var p = panel;
+        var r = Recorder.Stop(p == null ? null : new JsonObject { ["integrity"] = p.Integrity() });
+        if (p != null) Invoke(() => { p.Close(); if (panel == p) panel = null; });
+        BeginInvoke(UpdateTray);
+        return r;
     }
 
     /// false = quit. Runs before any page (or decrypted data) exists.
@@ -300,6 +382,8 @@ sealed partial class MainForm : Form {
 
     public static void AfterUnlock() {
         Store.Load();
+        Sessions.Flush();
+        Peers.Start();
         Cloud.EnsureEncrypted();
         try { if ((bool?)Store.Settings["sync"]?["enabled"] == true) Sync.Start(); } catch (Exception e) { Store.Log("sync: " + e.Message); }
     }
@@ -326,14 +410,16 @@ sealed partial class MainForm : Form {
                 var n = (JsonObject)m["note"].DeepClone();
                 n["updated"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 n["created"] ??= n["updated"].DeepClone();
-                return Store.SaveNote(n).DeepClone();
+                var saved = Store.SaveNote(n).DeepClone(); Peers.Soon();
+                return saved;
             }
             case "notesSaveMany": {
                 int c = 0;
                 foreach (var x in ((JsonArray)m["notes"]).OfType<JsonObject>()) { var n = (JsonObject)x.DeepClone(); n["updated"] ??= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); n["created"] ??= n["updated"].DeepClone(); Store.SaveNote(n); c++; }
+                Peers.Soon();
                 return c;
             }
-            case "noteDelete": Store.DeleteNote((string)m["id"]); return true;
+            case "noteDelete": Store.DeleteNote((string)m["id"]); Peers.Soon(); return true;
             case "importScan": return Importer.Scan(((JsonArray)m["paths"]).Select(x => (string)x));
             case "noteExport": {
                 var dir = (string)m["dir"]; Directory.CreateDirectory(dir); int c = 0;
@@ -369,6 +455,40 @@ sealed partial class MainForm : Form {
                 return p;
             }
             case "deviceForget": Sync.Forget((string)m["id"]); return SyncState();
+            // ---- other computers ----
+            case "peers": return Peers.List();
+            case "peerAdd": Peers.Pair((string)m["link"] ?? "").GetAwaiter().GetResult(); return Peers.List();
+            case "peerRemove": Peers.Remove((string)m["id"]).GetAwaiter().GetResult(); return Peers.List();
+            case "peerSync": Peers.SyncAll().GetAwaiter().GetResult(); return Peers.List();
+            case "peerSessions": return Peers.Sessions().GetAwaiter().GetResult();
+            case "peerThumb": return Peers.Thumb((string)m["peer"], (string)m["id"]).GetAwaiter().GetResult();
+            // ---- recording ----
+            case "recState": { var st = Recorder.State(); st["cfg"] = Recorder.Cfg.DeepClone(); st["hotkeys"] = hkState.DeepClone(); st["game"] = Recorder.GuessGame(); st["roblox"] = Roblox.Current(); return st; }
+            case "recSettings": {
+                var c = Recorder.Cfg; bool wasBuffer = (bool?)c["buffer"] ?? false; var oldDir = (string)c["dir"];
+                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "usernameMode" or "username") c[k] = v?.DeepClone();
+                Store.SaveSettings();
+                Invoke(RegisterKeys);
+                if ((string)c["dir"] != oldDir) Invoke(MapMedia);
+                bool nowBuffer = (bool?)c["buffer"] ?? false;
+                bool restart = Recorder.Running && !Recorder.Recording && ((JsonObject)m["settings"]).Any(kv => kv.Key is "fps" or "quality" or "desktopAudio" or "mic" or "monitor" or "encoder");
+                if (restart || (wasBuffer && !nowBuffer && !Recorder.Recording)) Recorder.StopEngine();
+                if (nowBuffer && !Recorder.Running) Recorder.EnsureEngine();
+                BeginInvoke(UpdateTray);
+                return Command("recState", new JsonObject());
+            }
+            case "recStart": {
+                var meta = AutoMeta(); // detected account, then anything the page filled in on top
+                if (m["meta"] is JsonObject given) foreach (var (k, v) in given) if (v != null) meta[k] = v.DeepClone();
+                return StartRec((string)m["mode"] ?? "fast", (m["game"] as JsonObject) ?? Recorder.GuessGame(), meta);
+            }
+            case "recStop": return StopRec();
+            case "recClip": return Recorder.SaveClip((double?)m["minutes"] ?? (double?)Recorder.Cfg["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta());
+            case "sessions": return Sessions.All();
+            case "sessionUpdate": Sessions.Update((string)m["id"], (JsonObject)m["fields"]); return Sessions.All();
+            case "sessionDelete": Sessions.Delete((string)m["id"], (bool?)m["files"] ?? false); return Sessions.All();
+            case "robloxNow": return Roblox.Current();
+            case "robloxPlace": return Roblox.ByPlace(long.Parse(((string)m["placeId"] ?? "").Trim()));
             case "init": {
                 if (!Vault.Unlocked) return new JsonObject { ["locked"] = true, ["boot"] = Store.Boot(), ["hasPassword"] = Vault.HasPassword, ["hasWindows"] = Vault.HasWindows };
                 return InitData();

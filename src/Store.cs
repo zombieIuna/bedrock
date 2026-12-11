@@ -10,7 +10,13 @@ using System.Text.Json.Nodes;
 namespace Bedrock;
 
 public static class Store {
-    public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Bedrock");
+    /// test builds only: BEDROCK_PROFILE=x runs a second, separate Bedrock (own data, key, window) to test PC-to-PC
+#if DEBUG
+    public static readonly string Profile = Environment.GetEnvironmentVariable("BEDROCK_PROFILE") is { Length: > 0 } pf ? "-" + new string(pf.Where(char.IsLetterOrDigit).ToArray()) : "";
+#else
+    public const string Profile = "";
+#endif
+    public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Bedrock" + Profile);
     public static readonly string ChainsDir = Path.Combine(Dir, "chains");
     public static readonly string NotesDir = Path.Combine(Dir, "notes");
     static readonly string SettingsPath = Path.Combine(Dir, "settings.bin");
@@ -94,7 +100,7 @@ public static class Store {
     public static void Unload() {
         Loaded = false;
         lock (gate) { Index = new(); Devices = new(); }
-        ChainCache.Clear(); Notes.Clear();
+        ChainCache.Clear(); Notes.Clear(); Sessions.Unload(); Peers.Unload();
         var theme = (string)Settings["theme"];
         Settings = new JsonObject { ["theme"] = theme };
     }
