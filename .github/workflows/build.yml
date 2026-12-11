@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   ios:
-    runs-on: macos-15
+    runs-on: macos-14
     defaults:
       run:
         shell: bash   # -eo pipefail: a failed xcodebuild can't hide behind "| tail"
