@@ -81,13 +81,20 @@ jobs:
           xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b
           xcrun simctl ui "$UDID" appearance dark
           xcrun simctl install "$UDID" sim/Build/Products/Debug-iphonesimulator/Bedrock.app
+          sleep 45  # let first-boot data migration finish
           mkdir -p ../shots
           APP=io.github.zombieiuna.bedrock
           shot() {
             name=$1; shift
             xcrun simctl terminate "$UDID" $APP 2>/dev/null || true
-            xcrun simctl launch --stdout="../shots/$name.out.txt" --stderr="../shots/$name.err.txt" "$UDID" $APP -demo "$@" || echo "launch failed" > "../shots/$name.launch.txt"
-            sleep 14
+            ok=0
+            # a freshly booted (Intel) simulator keeps refusing launches until SpringBoard has finished migrating
+            for try in $(seq 1 12); do
+              if xcrun simctl launch "$UDID" $APP -demo "$@" >/dev/null 2>&1; then ok=1; break; fi
+              sleep 10
+            done
+            [ $ok = 1 ] || echo "launch failed after retries" > "../shots/$name.launch.txt"
+            sleep 10
             xcrun simctl io "$UDID" screenshot "../shots/$name.png"
             (xcrun simctl spawn "$UDID" launchctl list | grep -i bedrock || echo "NOT RUNNING") > "../shots/$name.alive.txt"
           }
