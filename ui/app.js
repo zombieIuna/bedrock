@@ -871,7 +871,7 @@ Object.assign(ACT, {
   fastChain: async () => {
     const c = { name: 'Fast (AES-256)', notes: 'AES-256 with HMAC-SHA-512 - the standard banks use, hardware accelerated.', kdf: [{ algo: 'argon2id', memoryMiB: 256, iterations: 3, parallelism: 4, logN: 17, r: 8 }], layers: ['aes256'], mac: 'hmac-sha512', chunkKiB: 1024, saltBytes: 32, padding: 'padme', detached: false, needPassword: true, needKeyfiles: 0, format: 'bedrock-chain/1', id: Math.random().toString(16).slice(2, 18) };
     S.chains = await call('chainSave', { chain: c, pepper: 'none' });
-    if (tab().view === 'chains') { notice('Fast chain added - pick it when you encrypt, or for backups in Settings → Recording', 'good'); rerender(); }
+    if (['chains', 'settings'].includes(tab().view)) { notice('Fast chain added - choose it in Settings → Encryption', 'good'); rerender(); }
     return c.id;
   },
   importChain: async () => { const p = await call('pickFiles', { multi: false, title: 'A .chain file', filter: 'Bedrock chains|*.chain|All files|*.*' }); if (p[0]) openPath(p[0]); },

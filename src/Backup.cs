@@ -87,7 +87,9 @@ public static class Backup {
         var phones = plan.Where(p => p.Kind == "device").ToList();
         if (phones.Count > 0) targets.Add(new JsonObject { ["kind"] = "local", ["dir"] = Outbox }); // waits here until the phone has it
         var g = s["game"] as JsonObject;
-        var chain = (string)Cfg["chainId"] is string cid && Store.Chains().Any(c => c.Id == cid) ? cid : Store.Chains().First().Id;
+        // the chain picked for recordings (Settings → Encryption), else the default chain
+        var chain = (string)Cfg["chainId"] is string cid && Store.Chains().Any(c => c.Id == cid) ? cid
+            : (string)Store.Settings["defaultChain"] is string dc && Store.Chains().Any(c => c.Id == dc) ? dc : Store.Chains().First().Id;
         var name = $"{g?["name"] ?? "Desktop"} {DateTime.Parse((string)s["started"] ?? (string)s["created"]):yyyy-MM-dd HH-mm} {(string)s["title"] ?? s["mode"]}";
         var req = new JsonObject {
             ["chainId"] = chain, ["password"] = Key(), ["sources"] = new JsonArray(file), ["name"] = name + ".mp4",
