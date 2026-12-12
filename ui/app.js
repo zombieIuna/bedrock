@@ -1053,12 +1053,15 @@ VIEWS.clouds = {
       <p class="muted">One encryption pass can go to all of these at once. Each cloud only ever sees .rock files named by time + hash, inside a <span class="mono">Bedrock/</span> folder.</p>
       ${!S.tools.rclone ? callout('warn', 'cloud', 'rclone is needed for clouds', `<button class="btn sm" data-act="install" data-arg="rclone">Install rclone</button>`) : ''}
       <h2>Connected</h2>
-      ${S.remotes.length ? `<div class="list">${S.remotes.map(r => { const a = f.about?.[r.name]; return `<div class="row static">${ic(r.type === 'alias' ? 'drive' : 'cloud')}<div class="grow"><div class="t">${esc(r.name)} <span class="faint small">${esc(r.label)}</span></div><div class="s">${a ? (a.error ? esc(a.error) : `${a.used != null ? fmt(a.used) + ' used' : ''}${a.free != null ? ' · ' + fmt(a.free) + ' free' : ''}${a.total != null ? ' of ' + fmt(a.total) : ''}`) : '…'}${r.path ? ' · ' + esc(r.path) : ''}</div></div>${r.type === 'alias' ? '' : levelChip(r.share === 'na' ? 'caution' : r.share)}${chk('defTarget', r.name, (S.settings.defaultTargets || []).includes(r.name), '<span class="small">default</span>')}<button class="ib sm" data-act="rmRemote" data-arg="${esc(r.name)}" title="Disconnect">${ic('x')}</button></div>`; }).join('')}</div>` : '<p class="muted">None yet.</p>'}
+      ${S.remotes.length ? `<div class="list">${S.remotes.map(r => { const a = f.about?.[r.name]; return `<div class="row static">${ic(r.type === 'alias' ? 'drive' : 'cloud')}<div class="grow"><div class="t">${esc(r.name)} <span class="faint small">${esc(r.label)}</span></div><div class="s">${a ? (a.error ? esc(a.error) : `${a.used != null ? fmt(a.used) + ' used' : ''}${a.free != null ? ' · ' + fmt(a.free) + ' free' : ''}${a.total != null ? ' of ' + fmt(a.total) : ''}`) : '…'}${r.path ? ' · ' + esc(r.path) : ''}</div></div>${r.type === 'alias' ? '' : levelChip(r.share === 'na' ? 'caution' : r.share)}${chk('defTarget', r.name, (S.settings.defaultTargets || []).includes(r.name), '<span class="small">default</span>')}${r.type === 'alias' ? '' : `<button class="btn sm ${f.keys?.some(k => k.remote === r.name) ? '' : 'ghost'}" data-act="cloudKey" data-arg="${esc(r.name)}" title="Recovery key">${ic('key')}${f.keys?.some(k => k.remote === r.name) ? 'Key saved' : 'Recovery key'}</button>`}<button class="ib sm" data-act="rmRemote" data-arg="${esc(r.name)}" title="Disconnect">${ic('x')}</button></div>`; }).join('')}</div>` : '<p class="muted">None yet.</p>'}
       <h2>Add one</h2>
       <div class="cards">${S.kinds.map(k => `<div class="act-card" data-act="kind" data-arg="${k.type}" style="${f.kind === k.type ? 'background:var(--accent-soft)' : ''}"><b>${esc(k.name)}</b><span>${esc(k.note)}</span></div>`).join('')}</div>
       ${kind ? `<div class="card">
         <div class="field"><label>Name in Bedrock</label><input class="in" data-m="rname" value="${esc(f.rname || '')}" placeholder="${esc(kind.type)}"></div>
-        ${kind.fields.map(x => `<div class="field"><label>${esc(x.label)}</label><div class="inrow"><input class="in" type="${x.secret ? 'password' : 'text'}" data-m="fields.${x.key}" value="${esc(f.fields[x.key] || '')}" autocomplete="off">${x.key === 'remote' ? `<button class="btn" data-act="pickAlias">${ic('folderopen')}Pick</button>` : ''}</div></div>`).join('')}
+        ${kind.fields.some(x => x.optional) ? `<details class="adv" ${kind.fields.some(x => x.optional && f.fields[x.key]) ? 'open' : ''}><summary class="small muted">Use your own Google app (only if sign-in says "rate limit")</summary>
+          <p class="small muted">rclone's shared Google app sometimes hits Google's sign-up limit (Error 403: rate_limit_exceeded) - that's Google, not your VPN. Waiting usually fixes it. Or make your own free one: Google Cloud console → new project → enable the Google Drive API → OAuth consent screen (External, add yourself as a test user) → Credentials → OAuth client ID → Desktop app, and paste its ID and secret here.</p>
+          ${kind.fields.filter(x => x.optional).map(x => `<div class="field"><label>${esc(x.label)}</label><input class="in" type="${x.secret ? 'password' : 'text'}" data-m="fields.${x.key}" value="${esc(f.fields[x.key] || '')}" autocomplete="off"></div>`).join('')}</details>` : ''}
+        ${kind.fields.filter(x => !x.optional).map(x => `<div class="field"><label>${esc(x.label)}</label><div class="inrow"><input class="in" type="${x.secret ? 'password' : 'text'}" data-m="fields.${x.key}" value="${esc(f.fields[x.key] || '')}" autocomplete="off">${x.key === 'remote' ? `<button class="btn" data-act="pickAlias">${ic('folderopen')}Pick</button>` : ''}</div></div>`).join('')}
         ${kind.auth === 'oauth' ? callout('info', 'ext', 'Signs in through your browser', kind.type === 'drive' ? 'Google\'s own sign-in page opens. Bedrock asks only for access to files it creates (drive.file), not your whole Drive.' : 'The provider\'s own sign-in page opens; Bedrock never sees your password.') : ''}
         <div class="btns"><button class="btn primary" data-act="addRemote" ${f.adding ? 'disabled' : ''}>${ic('plus')}Connect</button></div>
         ${f.ajob ? `${jb(f.ajob)}` : ''}</div>` : ''}
@@ -1076,6 +1079,7 @@ VIEWS.clouds = {
 };
 async function loadAbout(t) {
   const f = t.f; f.about = {};
+  call('cloudKeys').then(k => { f.keys = k; if (tab() === t) rerender(); }).catch(() => { });
   for (const r of S.remotes) call('remoteAbout', { name: r.name }).then(a => { f.about[r.name] = a; if (tab() === t) rerender(); }).catch(e => { f.about[r.name] = { error: e.message }; });
 }
 Object.assign(ACT, {
@@ -1083,8 +1087,42 @@ Object.assign(ACT, {
   pickAlias: async () => { const d = await call('pickFolder', { title: 'Folder on another drive (USB, second disk…)' }); if (d) { F().fields.remote = d; rerender(); } },
   addRemote: async () => {
     const t = tab(); const f = t.f; f.adding = true; rerender();
-    try { S.remotes = await job('remoteAdd', { type: f.kind, name: (f.rname || f.kind).trim(), fields: f.fields }, m => { if (!f.ajob) { f.ajob = m.id; rerender(); } }); notice('Connected', 'good'); f.kind = null; f.loaded = false; }
+    const kindNow = f.kind, nameNow = (f.rname || f.kind).trim();
+    try {
+      S.remotes = await job('remoteAdd', { type: f.kind, name: nameNow, fields: f.fields }, m => { if (!f.ajob) { f.ajob = m.id; rerender(); } }); notice('Connected', 'good'); f.kind = null; f.loaded = false;
+      if ((await call('cloudKeyFind', { type: kindNow })).length) setTimeout(() => ACT.cloudKey(nameNow), 300); // e.g. MEGA's recovery key sitting in Downloads
+    }
     catch (e) { fail(e); } finally { f.adding = false; f.ajob = null; if (tab() === t) rerender(); renderStatus(); }
+  },
+  cloudKey: async name => {
+    const r = S.remotes.find(x => x.name === name); const f = F();
+    const has = (f.keys || await call('cloudKeys')).some(k => k.remote === name);
+    const found = has ? [] : await call('cloudKeyFind', { type: r?.type });
+    const megaLink = r?.type === 'mega' ? `<p class="small muted">Forgot the MEGA password? The recovery key is what <a class="link" data-act="openUrl" data-arg="https://mega.nz/recovery">MEGA's account recovery</a> asks for. It can't be used to sign in by itself.</p>` : '';
+    modal(`<h2>${ic('key')} Recovery key for ${esc(name)}</h2>
+      ${has ? `<p class="muted">Saved in Bedrock's vault, encrypted like everything else.</p>${megaLink}
+        <div id="ck-show"></div>
+        <div class="btns" style="justify-content:flex-end"><button class="btn ghost danger" id="ck-del">Remove</button><button class="btn" id="ck-copy">${ic('copy')}Copy</button><button class="btn primary" id="ck-reveal">Show for 30 s</button></div>`
+      : `<p class="muted">Keep the account's recovery key in the vault, encrypted, instead of a plain text file. Bedrock can then wipe the original.</p>${megaLink}
+        ${found.length ? `<div class="list">${found.map((x, i) => `<label class="row static"><input type="radio" name="ckf" value="${i}" ${i === 0 ? 'checked' : ''}>${ic('file')}<div class="grow"><div class="t">${esc(x.name)}</div><div class="s">Downloads · ${when(x.when)}</div></div></label>`).join('')}</div>` : ''}
+        <div class="btns"><button class="btn sm" id="ck-pick">${ic('folderopen')}Pick a file…</button></div>
+        <div class="field"><label>…or paste it</label><textarea class="in mono" id="ck-text" rows="2" spellcheck="false" autocomplete="off"></textarea></div>
+        <label class="inrow small"><input type="checkbox" id="ck-wipe" checked> Wipe the original file once it's saved (overwritten, then deleted)</label>
+        <div class="btns" style="justify-content:flex-end"><button class="btn primary" id="ck-save">${ic('lock')}Save in the vault</button></div>`}`, root => {
+      let picked = found[0]?.path || null;
+      const q = sel => root.querySelector(sel);
+      root.querySelectorAll('input[name=ckf]').forEach(x => x.onchange = () => picked = found[+x.value].path);
+      if (q('#ck-pick')) q('#ck-pick').onclick = async () => { const p = await call('pickFiles', { multi: false, filter: 'Text files|*.txt|All files|*.*', title: 'The recovery key file' }); if (p[0]) { picked = p[0]; q('#ck-pick').textContent = p[0].split(/[\\/]/).pop(); root.querySelectorAll('input[name=ckf]').forEach(x => x.checked = false); } };
+      if (q('#ck-save')) q('#ck-save').onclick = async () => {
+        const text = q('#ck-text').value.trim(), wipe = q('#ck-wipe').checked;
+        if (!text && !picked) return fail(new Error('Pick the file or paste the key.'));
+        try { f.keys = await call('cloudKeyAdd', { remote: name, path: text ? null : picked, text: text || null, wipe }); root.innerHTML = ''; notice(`Recovery key saved for ${name}${!text && wipe ? ' · original file wiped' : ''}`, 'good'); rerender(); }
+        catch (e) { fail(e); }
+      };
+      if (q('#ck-reveal')) q('#ck-reveal').onclick = async () => { const k = await call('cloudKeyShow', { remote: name }); q('#ck-show').innerHTML = `<div class="mono" style="word-break:break-all;padding:10px;margin:8px 0;background:var(--page-2);border-radius:6px;user-select:all">${esc(k)}</div>`; setTimeout(() => { const e = q('#ck-show'); if (e) e.innerHTML = ''; }, 30000); };
+      if (q('#ck-copy')) q('#ck-copy').onclick = async () => { const k = await call('cloudKeyShow', { remote: name }); await navigator.clipboard.writeText(k); notice('Copied · the clipboard is cleared in 30 s'); setTimeout(async () => { try { if (await navigator.clipboard.readText() === k) await navigator.clipboard.writeText(''); } catch { } }, 30000); };
+      if (q('#ck-del')) q('#ck-del').onclick = async () => { root.innerHTML = ''; if (!await confirmBox('Remove the recovery key?', 'It is deleted from the vault. Make sure you have it somewhere else.', 'Remove', true)) return; f.keys = await call('cloudKeyRemove', { remote: name }); rerender(); };
+    });
   },
   rmRemote: async name => { if (!await confirmBox('Disconnect ' + name + '?', 'Bedrock forgets the login. Files already in that cloud stay there.', 'Disconnect', true)) return; S.remotes = await call('remoteRemove', { name }); rerender(); renderStatus(); },
   defTarget: async name => { const d = new Set(S.settings.defaultTargets || []); d.has(name) ? d.delete(name) : d.add(name); S.settings.defaultTargets = [...d]; await call('settingsSave', { settings: { defaultTargets: [...d] } }); rerender(); },

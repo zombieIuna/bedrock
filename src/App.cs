@@ -165,11 +165,18 @@ sealed partial class MainForm : Form {
         Vault.Locked += () => { Store.Unload(); Post(new JsonObject { ["type"] = "locked" }); };
         Sync.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
         Peers.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
+        var diskTimer = new System.Windows.Forms.Timer { Interval = 3 * 60_000 }; diskTimer.Tick += (_, _) => OffloadCheck(); diskTimer.Start();
         Recorder.Event = e => {
             Post(new JsonObject { ["type"] = "rec", ["event"] = e });
             if ((string)e["type"] == "recSaved" && Vault.Unlocked && Backup.On) { var sid = (string)e["session"]["id"]; Task.Run(() => { try { BackupSession(sid); } catch (Exception ex) { BeginInvoke(() => Toast.Show(this, "Backup didn't start", ex.Message, Toast.Kind.Warn)); } }); }
+            if ((string)e["type"] == "recSaved") OffloadCheck();
             if ((string)e["type"] == "recSaved") { var ses = (JsonObject)e["session"]; var secs = (int)((double?)ses["duration"] ?? 0); Toast.Show(this, (string)ses["mode"] == "clip" ? "Clip saved" : (string)ses["mode"] == "prerecord" ? "Verified session saved" : "Recording saved", $"{ses["game"]?["name"] ?? "Desktop"} · {secs / 60}:{secs % 60:00}", Toast.Kind.Saved); }
             if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"], Toast.Kind.Warn);
+            if ((string)e["type"] == "recGame") {
+                var how = (string)e["how"];
+                if (how == "joined") Toast.Show(this, "Recording " + (string)e["game"], "Picked up when you joined - saved under this game", Toast.Kind.Rec);
+                BeginInvoke(() => panel?.GameChanged());
+            }
             BeginInvoke(UpdateTray);
         };
         MapMedia();
@@ -231,16 +238,33 @@ sealed partial class MainForm : Form {
             core?.SetVirtualHostNameToFolderMapping("thumbs.bedrock", th, CoreWebView2HostResourceAccessKind.Allow);
         } catch (Exception e) { Store.Log("media map: " + e.Message); }
     }
+    // hotkeys answer straight away (toast first); starting, stopping and saving happen off the UI thread, so a
+    // long recording never freezes Bedrock while it's being finished
+    volatile bool starting;
     void HotKey(int id) {
-        try {
-            if (!Vault.Unlocked) { Toast.Show(this, "Bedrock is locked", "Unlock it to record", Toast.Kind.Warn); return; }
-            var c = Recorder.Cfg;
-            if (id == 1) { if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record", Toast.Kind.Warn); return; } Toast.Show(this, "Saving clip…", $"Last {c["bufferMin"]} minutes", Toast.Kind.Rec); Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()); }
-            else if (id == 2) { if (Recorder.Recording) StopRec(); else { StartRec("fast", Recorder.GuessGame(), AutoMeta()); Toast.Show(this, "Recording started", $"{c["hkRecord"]} again to stop", Toast.Kind.Rec); } }
-            else if (id == 4) Invoke(CyclePanel);
-            else if (id == 5) TogglePause(null);
-            else if (id == 3) { if (Recorder.Recording) StopRec(); else { var g = (Store.Settings["rec"]["lastGame"] as JsonObject) ?? Recorder.GuessGame(); StartRec("prerecord", g, AutoMeta()); } }
-        } catch (Exception e) { Toast.Show(this, "Couldn't record", e.Message, Toast.Kind.Warn); }
+        if (!Vault.Unlocked) { Toast.Show(this, "Bedrock is locked", "Unlock it to record", Toast.Kind.Warn); return; }
+        var c = Recorder.Cfg;
+        void Bg(Action a, string what) => Task.Run(() => { try { a(); } catch (Exception e) { BeginInvoke(() => Toast.Show(this, what, e.Message, Toast.Kind.Warn)); } });
+        if (id == 4) { CyclePanel(); return; }
+        if (id == 5) { Bg(() => TogglePause(null), "Couldn't pause"); return; }
+        if (id == 1) {
+            if (!Recorder.Running) { Toast.Show(this, "Replay buffer is off", "Turn it on in Bedrock → Record", Toast.Kind.Warn); return; }
+            Toast.Show(this, "Saving clip…", $"Last {c["bufferMin"]} minutes", Toast.Kind.Rec);
+            Bg(() => Recorder.SaveClip((double?)c["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta()), "Couldn't save the clip");
+            return;
+        }
+        if (id is not (2 or 3)) return;
+        if (starting) return; // already on its way
+        if (Recorder.Recording) {
+            var p = panel; var integrity = p == null ? null : new JsonObject { ["integrity"] = p.Integrity() };
+            Toast.Show(this, "Stopped", "Saving in the background - you can start another one", Toast.Kind.Rec);
+            Bg(() => StopRec(integrity, p), "Couldn't save the recording");
+            return;
+        }
+        starting = true;
+        bool verified = id == 3;
+        Toast.Show(this, verified ? "Verified pre-record" : "Recording", verified ? $"{c["hkPanel"]} shrinks or hides the panel" : $"{c["hkRecord"]} again to stop", Toast.Kind.Rec);
+        Bg(() => { try { StartRec(verified ? "prerecord" : "fast", Recorder.GuessGame(), AutoMeta()); } finally { starting = false; } }, "Couldn't record");
     }
     void TogglePause(string reason) {
         var c = Recorder.Cfg;
@@ -274,7 +298,6 @@ sealed partial class MainForm : Form {
         var shown = Recorder.Preview(mode, game, meta);
         Invoke(() => {
             panel?.Close(); panel = new VerifiedPanel(shown, exe, (int?)Recorder.Cfg["panelAuto"] ?? 20); panel.Show();
-            Toast.Show(this, "Verified pre-record", $"{Recorder.Cfg["hkPanel"]} shrinks or hides the panel");
         });
         try {
             var s = Recorder.Start(mode, game, meta, shown, nextPiece: true);
@@ -282,11 +305,10 @@ sealed partial class MainForm : Form {
             return s;
         } catch { Invoke(() => { panel?.Close(); panel = null; }); throw; }
     }
-    JsonObject StopRec() {
-        // the panel stays on screen until the last frame is written
-        var p = panel;
-        var r = Recorder.Stop(p == null ? null : new JsonObject { ["integrity"] = p.Integrity() });
-        if (p != null) Invoke(() => { p.Close(); if (panel == p) panel = null; });
+    JsonObject StopRec() { var p = panel; return StopRec(p == null ? null : new JsonObject { ["integrity"] = p.Integrity() }, p); }
+    JsonObject StopRec(JsonObject extra, VerifiedPanel p) {
+        // the panel stays on screen until the last frame is written, then goes; the file is finished after that
+        var r = Recorder.Stop(extra, () => { if (p != null) BeginInvoke(() => { p.Close(); if (panel == p) panel = null; }); BeginInvoke(UpdateTray); });
         BeginInvoke(UpdateTray);
         return r;
     }
@@ -414,6 +436,7 @@ sealed partial class MainForm : Form {
     public static void AfterUnlock() {
         Store.Load();
         Sessions.Flush();
+        Task.Run(() => { try { var n = Sessions.Tidy(); if (n > 0) Store.Log($"recordings: moved {n} into the Games folder"); } catch { } });
         Peers.Start();
         Cloud.EnsureEncrypted();
         try { if ((bool?)Store.Settings["sync"]?["enabled"] == true) Sync.Start(); } catch (Exception e) { Store.Log("sync: " + e.Message); }
@@ -497,7 +520,7 @@ sealed partial class MainForm : Form {
             case "recState": { var st = Recorder.State(); var cfg = (JsonObject)Recorder.Cfg.DeepClone(); cfg.Remove("accountKey"); if (cfg["backup"] is JsonObject bk) bk.Remove("key"); st["cfg"] = cfg; st["hotkeys"] = hkState.DeepClone(); st["game"] = Recorder.GuessGame(); st["roblox"] = Roblox.Current(); return st; }
             case "recSettings": {
                 var c = Recorder.Cfg; bool wasBuffer = (bool?)c["buffer"] ?? false; var oldDir = (string)c["dir"];
-                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "hkPanel" or "hkPause" or "panelAuto" or "usernameMode" or "username") c[k] = v?.DeepClone();
+                foreach (var (k, v) in (JsonObject)m["settings"]) if (k is "dir" or "fps" or "quality" or "bufferMin" or "buffer" or "desktopAudio" or "mic" or "monitor" or "encoder" or "hkClip" or "hkRecord" or "hkPre" or "hkPanel" or "hkPause" or "panelAuto" or "offload" or "offloadGb" or "usernameMode" or "username") c[k] = v?.DeepClone();
                 Store.SaveSettings();
                 Invoke(RegisterKeys);
                 if ((string)c["dir"] != oldDir) Invoke(MapMedia);
@@ -517,6 +540,10 @@ sealed partial class MainForm : Form {
             case "recClip": return Recorder.SaveClip((double?)m["minutes"] ?? (double?)Recorder.Cfg["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta());
             case "sessions": return Sessions.All();
             case "sessionUpdate": Sessions.Update((string)m["id"], (JsonObject)m["fields"]); return Sessions.All();
+            case "sessionOffload": return StartJob("Moving to the cloud", j => { var n = Offload((string)m["id"]).GetAwaiter().GetResult(); return n; });
+            case "sessionBringBack": return StartJob("Bringing back a recording", j => BringBack(j, (string)m["id"]));
+            case "offloadNow": OffloadCheck(); return true;
+            case "sessionFileUnder": return Sessions.FileUnder((string)m["id"], m["game"] as JsonObject);
             case "sessionDelete": Sessions.Delete((string)m["id"], (bool?)m["files"] ?? false); return Sessions.All();
             case "recPause": Recorder.Pause((string)m["reason"]); BeginInvoke(UpdateTray); return Recorder.State();
             case "recResume": Recorder.Resume(); BeginInvoke(UpdateTray); return Recorder.State();
@@ -666,7 +693,12 @@ sealed partial class MainForm : Form {
                 return true;
             }
             // ---- clouds ----
-            case "remoteAdd": return StartJob("Adding " + (string)m["name"], j => { Cloud.Add((string)m["type"], (string)m["name"], m["fields"] as JsonObject, s => Progress(j, s, force: true)); return Cloud.Remotes(); });
+            case "remoteAdd": return StartJob("Adding " + (string)m["name"], j => { Cloud.Add((string)m["type"], (string)m["name"], m["fields"] as JsonObject, s => Progress(j, s, force: true), j.Cts.Token); return Cloud.Remotes(); });
+            case "cloudKeys": return CloudKeys.List();
+            case "cloudKeyFind": return CloudKeys.Find((string)m["type"]);
+            case "cloudKeyAdd": return CloudKeys.Add((string)m["remote"], (string)m["path"], (string)m["text"], (bool?)m["wipe"] ?? false);
+            case "cloudKeyShow": return CloudKeys.Get((string)m["remote"]);
+            case "cloudKeyRemove": CloudKeys.Forget((string)m["remote"]); return CloudKeys.List();
             case "remoteRemove": Cloud.Remove((string)m["name"]); return Cloud.Remotes();
             case "remoteAbout": return Cloud.About((string)m["name"]);
             case "remoteList": return Cloud.List((string)m["name"]);
@@ -755,6 +787,91 @@ sealed partial class MainForm : Form {
     }
 
     /// encrypted copy of one recording to the clouds / phone with the most room (Settings → Recording → Backups)
+    Task<JsonNode> RunJob(string title, Func<Job, JsonNode> work) {
+        var tcs = new TaskCompletionSource<JsonNode>(TaskCreationOptions.RunContinuationsAsynchronously);
+        StartJob(title, j => { try { var r = work(j); tcs.TrySetResult(r); return r; } catch (Exception e) { tcs.TrySetException(e); throw; } });
+        return tcs.Task;
+    }
+
+    // ---------------- keeping the disk from filling up ----------------
+    // When free space on the recordings drive drops under the limit (10 GB by default), the oldest recordings are
+    // moved to a cloud: encrypted into a .rock (or the backup they already have is used), the cloud copy's size
+    // checked, and only then is the video deleted here. The picture, info and proof stay, so it's still in the
+    // list; opening it brings the video back and checks its SHA-256 against the one recorded.
+    int offloadBusy; DateTime offloadWarned;
+    void OffloadCheck() {
+        if (!Vault.Unlocked || (bool?)Recorder.Cfg["offload"] != true) return;
+        if (Interlocked.Exchange(ref offloadBusy, 1) == 1) return;
+        Task.Run(() => {
+            try {
+                var dir = (string)Recorder.Cfg["dir"]; long min = (long)(((double?)Recorder.Cfg["offloadGb"] ?? 10) * (1L << 30));
+                if (Store.FreeOn(dir) >= min) return;
+                if (!Cloud.Remotes().OfType<JsonObject>().Any(r => (string)r["type"] != "alias")) {
+                    if (DateTime.Now - offloadWarned > TimeSpan.FromHours(6)) { offloadWarned = DateTime.Now; BeginInvoke(() => Toast.Show(this, "Disk almost full", $"{Fmt(Store.FreeOn(dir))} free · connect a cloud so old recordings can move there", Toast.Kind.Warn)); }
+                    return;
+                }
+                var cands = Sessions.All().OfType<JsonObject>()
+                    .Where(s => s["offloaded"] == null && (bool?)s["keepLocal"] != true && File.Exists((string)s["file"] ?? ""))
+                    .OrderBy(s => DateTime.TryParse((string)s["started"] ?? (string)s["created"], out var t) ? t : DateTime.MaxValue).ToList();
+                int moved = 0; long freed = 0;
+                foreach (var s in cands) {
+                    if (Store.FreeOn(dir) >= min + (4L << 30)) break; // a little past the line, so it doesn't run after every recording
+                    try { freed += Offload((string)s["id"]).GetAwaiter().GetResult(); moved++; }
+                    catch (Exception e) { Store.Log("offload: " + e.Message); BeginInvoke(() => Toast.Show(this, "Couldn't move a recording to the cloud", e.Message, Toast.Kind.Warn)); break; }
+                }
+                if (moved > 0) { var n = moved; var f = freed; BeginInvoke(() => Toast.Show(this, $"Freed {Fmt(f)}", $"{n} old recording{(n == 1 ? "" : "s")} moved to the cloud, encrypted · open one to bring it back", Toast.Kind.Saved)); }
+            } catch (Exception e) { Store.Log("offload check: " + e.Message); }
+            finally { offloadBusy = 0; }
+        });
+    }
+    /// one recording -> cloud; returns the bytes freed
+    async Task<long> Offload(string id) {
+        var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
+        if (s["offloaded"] != null) return 0;
+        var file = (string)s["file"]; if (!File.Exists(file)) throw new BedrockError("The video isn't there.");
+        if (Recorder.Recording && Recorder.State()["session"]?["file"]?.ToString() == file) throw new BedrockError("That one is still recording.");
+        var size = new FileInfo(file).Length;
+        // a cloud copy it already has?
+        JsonObject loc = CloudCopy((string)s["rock"]);
+        string rock = (string)s["rock"];
+        if (loc == null) {
+            var (req, _) = Backup.Request(s, cloudOnly: true);
+            var r = (JsonObject)await RunJob("Moving to the cloud: " + ((string)s["game"]?["name"] ?? "recording"), j => Encrypt(j, req));
+            rock = (string)r["id"];
+            Sessions.Update(id, new JsonObject { ["rock"] = rock });
+            loc = CloudCopy(rock) ?? throw new BedrockError("The upload didn't finish.");
+        }
+        // check the cloud really has all of it before anything is deleted here
+        var e = Store.Entry(rock); long want = (long?)e?["rockSize"] ?? -1; // the .rock (encrypted) size, not the video
+        var have = Cloud.SizeOf((string)loc["remote"], (string)loc["path"]);
+        if (have == null || (want > 0 && have != want)) throw new BedrockError($"The copy in {loc["remote"]} doesn't look complete - kept the video here.");
+        Sessions.SetOffloaded(id, new JsonObject { ["at"] = DateTime.Now.ToString("o"), ["rock"] = rock, ["remote"] = (string)loc["remote"], ["size"] = size });
+        File.Delete(file);
+        Post(new JsonObject { ["type"] = "rec", ["event"] = new JsonObject { ["type"] = "offloaded", ["id"] = id } });
+        return size;
+    }
+    static JsonObject CloudCopy(string rock) {
+        if (rock == null) return null;
+        var e = Store.Entry(rock);
+        return (e?["locations"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(l => (string)l["kind"] == "remote" && Cloud.Remotes().OfType<JsonObject>().Any(r => (string)r["name"] == (string)l["remote"]));
+    }
+    /// cloud -> back where it was, checked against the recorded SHA-256
+    JsonNode BringBack(Job j, string id) {
+        var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
+        var off = s["offloaded"] as JsonObject ?? throw new BedrockError("It's already on this PC.");
+        var loc = CloudCopy((string)off["rock"]) ?? throw new BedrockError("Its cloud isn't connected any more - reconnect it in Clouds.");
+        var file = (string)s["file"]; var dir = Path.GetDirectoryName(file); Directory.CreateDirectory(dir);
+        var r = (JsonObject)Decrypt(j, new JsonObject { ["from"] = new JsonObject { ["remote"] = (string)loc["remote"], ["path"] = (string)loc["path"] }, ["expect"] = (string)off["rock"], ["password"] = "", ["dest"] = dir }, true);
+        var outPath = (string)r["out"];
+        Progress(j, "Checking the video", 0, 0, true);
+        string sha; using (var f = File.OpenRead(outPath)) sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(f)).ToLowerInvariant();
+        if (sha != (string)s["sha256"]) { try { File.Delete(outPath); } catch { } throw new BedrockError("The video that came back doesn't match the one recorded (SHA-256) - nothing was changed."); }
+        if (!string.Equals(outPath, file, StringComparison.OrdinalIgnoreCase)) File.Move(outPath, file, true);
+        Sessions.SetOffloaded(id, null);
+        Post(new JsonObject { ["type"] = "rec", ["event"] = new JsonObject { ["type"] = "offloaded", ["id"] = id } });
+        return new JsonObject { ["file"] = file };
+    }
+
     JsonObject BackupSession(string id) {
         var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
         var (req, phones) = Backup.Request(s);

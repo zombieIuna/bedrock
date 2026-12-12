@@ -67,11 +67,20 @@ public static class Backup {
         return copies >= 9 ? ok : ok.Take(copies).ToList(); // 9 = everywhere
     }
 
+    /// for moving a recording off this PC: the cloud with the most room (any connected cloud, not only the ones
+    /// picked for automatic backups - it has to come back from somewhere you can always reach)
+    public static List<Spot> CloudPlan(long size) {
+        var need = size + size / 8 + 2_000_000;
+        return Cloud.Remotes().OfType<JsonObject>().Where(r => (string)r["type"] != "alias").Select(r => new Spot("remote", (string)r["name"], (string)r["name"], CloudFree((string)r["name"])))
+            .Where(s => s.Free == null || s.Free - s.Free / 20 > need).OrderByDescending(s => s.Free.HasValue).ThenByDescending(s => s.Free ?? 0).Take(1).ToList();
+    }
+
     /// the Encrypt request for one recording, and which phones should fetch it afterwards
-    public static (JsonObject req, List<Spot> phones) Request(JsonObject s) {
+    public static (JsonObject req, List<Spot> phones) Request(JsonObject s, bool cloudOnly = false) {
         var file = (string)s["file"];
         if (file == null || !File.Exists(file)) throw new BedrockError("The video isn't there any more.");
-        var plan = Plan(new FileInfo(file).Length);
+        var plan = cloudOnly ? CloudPlan(new FileInfo(file).Length) : Plan(new FileInfo(file).Length);
+        if (cloudOnly && plan.Count == 0) throw new BedrockError("No cloud has room for this recording.");
         if (plan.Count == 0) throw new BedrockError("No cloud or phone has room for this recording. Add a cloud, or free up space.");
         var targets = new JsonArray();
         foreach (var p in plan.Where(p => p.Kind == "remote")) targets.Add(new JsonObject { ["kind"] = "remote", ["remote"] = p.Id });

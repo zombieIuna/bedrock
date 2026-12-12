@@ -18,7 +18,14 @@ async function saveNotesSettings(patch) { S.settings.notes = { ...NS(), ...patch
 function renderNotesSide(el) {
   const q = S.filter.trim();
   const cur = tab()?.view === 'note' ? tab().arg : null;
-  const row = n => `<div class="t-item ${n.id === cur ? 'on' : ''}" draggable="true" data-act="note" data-arg="${n.id}" title="${esc(noteTitle(n))}">${ic(n.pinned ? 'tag' : 'text')}<span class="nm">${esc(noteTitle(n))}</span></div>`;
+  // notes inside notes: a note dropped onto another sits under it, behind a > arrow, like a folder
+  const kidsOf = new Map(); for (const n of S.notes) if (n.parent && noteById(n.parent)) (kidsOf.get(n.parent) || kidsOf.set(n.parent, []).get(n.parent)).push(n);
+  const row = n => {
+    const kids = kidsOf.get(n.id); const closed = S.tree.closed['p:' + n.id];
+    const self = `<div class="t-item ${n.id === cur ? 'on' : ''} ${kids ? 'has-kids' : ''} ${closed ? 'closed' : ''}" draggable="true" data-act="note" data-arg="${n.id}" title="${esc(noteTitle(n))}">${kids ? `<span class="kid-tog" data-act="fold" data-arg="p:${n.id}">${ic('chev', 'chev')}</span>` : ''}${ic(n.pinned ? 'tag' : 'text')}<span class="nm">${esc(noteTitle(n))}</span>${kids ? `<span class="meta">${kids.length}</span>` : ''}</div>`;
+    return kids ? self + `<div class="t-kids ${closed ? 'closed' : ''}">${sortNotes(kids).map(row).join('')}</div>` : self;
+  };
+  const top = n => !(n.parent && noteById(n.parent));
   if (q) {
     const tagQ = q.startsWith('#') ? q.slice(1) : null;
     const hits = sortNotes(S.notes.filter(n => tagQ ? tagsOf(n).some(t => t.toLowerCase().startsWith(tagQ)) : (noteTitle(n) + '\n' + (n.body || '')).toLowerCase().includes(q)));
@@ -32,7 +39,7 @@ function renderNotesSide(el) {
   if (!S.notes.length && !NS().folders.length) { el.innerHTML = `<div class="t-empty">No notes yet.<br><a class="link" data-act="newNote">New note</a> (Ctrl+N) or <a class="link" data-act="importNotes">import</a> from Notesnook, Notion, Obsidian or text files. Everything is encrypted on disk.</div>`; return; }
   const root = { kids: {}, items: [] };
   for (const f of NS().folders) { let n = root; for (const p of f.split('/').filter(Boolean)) n = n.kids[p] ||= { kids: {}, items: [] }; }
-  for (const nt of S.notes) { let n = root; for (const p of (nt.folder || '').split('/').filter(Boolean)) n = n.kids[p] ||= { kids: {}, items: [] }; n.items.push(nt); }
+  for (const nt of S.notes.filter(top)) { let n = root; for (const p of (nt.folder || '').split('/').filter(Boolean)) n = n.kids[p] ||= { kids: {}, items: [] }; n.items.push(nt); }
   const node = (n, path) => Object.keys(n.kids).sort((a, b) => a.localeCompare(b)).map(k => {
     const p = path ? path + '/' + k : k; const c = n.kids[k]; const closed = S.tree.closed['n:' + p];
     return `<div class="t-folder ${closed ? 'closed' : ''}" draggable="true" data-act="fold" data-arg="n:${esc(p)}" data-folder="${esc(p)}">${ic('chev', 'chev')}<span class="nm">${esc(k)}</span><span class="meta">${countItems(c) || ''}</span></div>
@@ -43,8 +50,9 @@ function renderNotesSide(el) {
   el.innerHTML = node(root, '') + sortNotes(root.items).map(row).join('')
     + (tagKeys.length ? `<div class="t-sec">Tags</div><div class="t-tags">${tagKeys.map(t => `<span class="t-tag" data-act="tagFilter" data-arg="${esc(t)}">#${esc(t)} <i>${tags[t]}</i></span>`).join('')}</div>` : '');
 }
-// drag & drop in the notes list: notes and whole folders. Onto a folder = inside it (folders nest, like the >
-// arrows show), onto a note = into that note's folder, onto empty space = top level. Hovering a closed folder opens it.
+// drag & drop in the notes list: notes and whole folders. Onto a folder = inside it; onto the middle of a note =
+// inside that note (it gets a > arrow); onto a note's top/bottom edge = next to it; onto empty space = top level.
+// Hovering a closed folder or note opens it.
 let dragNow = null, dragOpenT = null, dragOver = null;
 document.addEventListener('dragstart', e => {
   if (S.sideMode !== 'notes' || !e.target.closest?.('#tree')) return;
@@ -53,28 +61,37 @@ document.addEventListener('dragstart', e => {
   e.dataTransfer.setData('text/x-bedrock-' + dragNow.kind, dragNow.id); e.dataTransfer.effectAllowed = 'move';
   setTimeout(() => dragNow && (it || fo).classList.add('dragging'));
 });
-function dropAt(e) { // -> { into: folder path, el: what to highlight } or null
+const isUnder = (id, anc) => { for (let n = noteById(id), i = 0; n?.parent && i < 50; n = noteById(n.parent), i++) if (n.parent === anc) return true; return false; };
+function dropAt(e) { // -> { into: folder path, parent: note id or null, el: what to highlight, line } or null
   if (!dragNow) return null;
   const fo = e.target.closest('.t-folder[data-folder]'), it = e.target.closest('.t-item[data-act="note"]');
-  let into, el;
+  let into, parent = null, el, line = false;
   if (fo) { into = fo.dataset.folder; el = fo; }
-  else if (it) { into = noteById(it.dataset.arg)?.folder || ''; el = into ? $(`.t-folder[data-folder="${CSS.escape(into)}"]`) : null; }
+  else if (it) {
+    const tn = noteById(it.dataset.arg); if (!tn) return null;
+    const r = it.getBoundingClientRect(), y = (e.clientY - r.top) / r.height;
+    if (dragNow.kind === 'note' && y > 0.25 && y < 0.75) { into = tn.folder || ''; parent = tn.id; el = it; } // inside the note
+    else { into = tn.folder || ''; parent = tn.parent && noteById(tn.parent) ? tn.parent : null; el = it; line = y < 0.5 ? 'above' : 'below'; } // next to it
+  }
   else if (e.target.closest('#tree')) into = '';
   else return null;
   if (dragNow.kind === 'folder' && (into === dragNow.id || into.startsWith(dragNow.id + '/'))) return null; // not into itself
-  return { into, el };
+  if (dragNow.kind === 'note' && parent && (parent === dragNow.id || isUnder(parent, dragNow.id))) return null; // not into itself or its own sub-notes
+  return { into, parent, el, line };
 }
-function dragClear() { $$('.drop-in,.dragging').forEach(x => x.classList.remove('drop-in', 'dragging')); $('#tree')?.classList.remove('drop-root'); clearTimeout(dragOpenT); dragOver = null; }
+const DROP_CLS = ['drop-in', 'drop-above', 'drop-below'];
+function dragClear() { $$('.drop-in,.dragging,.drop-above,.drop-below').forEach(x => x.classList.remove(...DROP_CLS, 'dragging')); $('#tree')?.classList.remove('drop-root'); clearTimeout(dragOpenT); dragOver = null; }
 document.addEventListener('dragover', e => {
   const t = dropAt(e);
-  $$('.drop-in').forEach(x => x !== t?.el && x.classList.remove('drop-in'));
-  $('#tree')?.classList.toggle('drop-root', !!t && t.into === '');
+  $$('.drop-in,.drop-above,.drop-below').forEach(x => x.classList.remove(...DROP_CLS));
+  $('#tree')?.classList.toggle('drop-root', !!t && !t.el);
   if (!t) return;
   e.preventDefault(); e.dataTransfer.dropEffect = 'move';
-  t.el?.classList.add('drop-in');
-  if (t.el && t.el !== dragOver) { // open a closed folder after a moment
+  t.el?.classList.add(t.line ? 'drop-' + t.line : 'drop-in');
+  const key = t.el && (t.el.dataset.folder != null ? 'n:' + t.into : t.parent && !t.line ? 'p:' + t.parent : null);
+  if (t.el && t.el !== dragOver) { // open a closed folder / note after a moment
     dragOver = t.el; clearTimeout(dragOpenT);
-    if (t.el.classList.contains('closed')) dragOpenT = setTimeout(() => { S.tree.closed['n:' + t.into] = false; t.el.classList.remove('closed'); t.el.nextElementSibling?.classList.remove('closed'); }, 650);
+    if (key && t.el.classList.contains('closed')) dragOpenT = setTimeout(() => { S.tree.closed[key] = false; t.el.classList.remove('closed'); t.el.nextElementSibling?.classList.remove('closed'); }, 650);
   }
 }, true);
 document.addEventListener('dragend', () => { dragNow = null; dragClear(); }, true);
@@ -84,9 +101,18 @@ document.addEventListener('drop', async e => {
   e.preventDefault(); e.stopImmediatePropagation();
   if (!t) return;
   if (d.kind === 'note') {
-    const n = noteById(d.id); if (!n || (n.folder || '') === t.into) return;
-    n.folder = t.into; if (t.into) S.tree.closed['n:' + t.into] = false;
-    await persist(n); renderSide(); if (tab().arg === n.id) rerender();
+    const n = noteById(d.id); if (!n) return;
+    const parent = t.parent || null;
+    if ((n.folder || '') === t.into && (n.parent && noteById(n.parent) ? n.parent : null) === parent) return;
+    // its own sub-notes come along into the new folder
+    const subs = S.notes.filter(x => isUnder(x.id, n.id) && (x.folder || '') !== t.into);
+    n.folder = t.into; if (parent) n.parent = parent; else delete n.parent;
+    if (t.into) S.tree.closed['n:' + t.into] = false;
+    if (parent) S.tree.closed['p:' + parent] = false;
+    subs.forEach(x => x.folder = t.into);
+    if (subs.length) await editAll([n, ...subs]); else { await persist(n); renderSide(); }
+    if (tab().arg === n.id) rerender();
+    if (parent) notice(`"${noteTitle(n)}" is now inside "${noteTitle(noteById(parent))}"`, 'good');
     return;
   }
   const old = d.id, np = (t.into ? t.into + '/' : '') + old.split('/').pop();
@@ -118,6 +144,7 @@ Object.assign(ACT, {
   },
 });
 
+const noteChain = n => { const out = []; for (let p = n.parent && noteById(n.parent), i = 0; p && i < 50; p = p.parent && noteById(p.parent), i++) out.unshift(p); return out; };
 let lastNote = null;
 function openNote(id, opts = {}) {
   lastNote = id;
@@ -265,7 +292,7 @@ VIEWS.note = {
     const font = o.font === 'serif' ? '"Iowan Old Style", Georgia, serif' : o.font === 'mono' ? '"JetBrains Mono", "Cascadia Mono", Consolas, monospace' : 'inherit';
     const modes = [...(pl.live ? [['live', 'Live']] : []), ['source', 'Source'], ['read', 'Read']];
     return `<div class="note-wrap">${pl.outline ? outlineHtml(n) : ''}<div class="page note-page ${o.width === 'full' ? 'full' : ''}" style="--nfs:${o.fontSize}px;--nlh:${o.lineHeight};--nff:${font}">
-      <div class="note-bar"><div class="crumbs">${ic('text')}${esc(n.folder ? n.folder.split('/').join(' / ') : 'Notes')}</div><div class="grow"></div>
+      <div class="note-bar"><div class="crumbs">${ic('text')}${esc(n.folder ? n.folder.split('/').join(' / ') : 'Notes')}${noteChain(n).map(p => ` / <a class="link" data-act="note" data-arg="${p.id}">${esc(noteTitle(p))}</a>`).join('')}</div><div class="grow"></div>
         <span class="faint small" id="note-saved">${n.updated ? 'Saved ' + when(new Date(n.updated).toISOString()) : ''}</span>
         <div class="seg">${modes.map(([v, l]) => `<button class="${mode === v ? 'on' : ''}" data-act="noteMode" data-arg="${v}">${l}</button>`).join('')}</div>
         <button class="ib" data-act="noteMenu" title="More">${ic('settings')}</button></div>

@@ -27,7 +27,7 @@ public static class Cloud {
 
     // What Bedrock knows how to set up from its own UI. Anything else: "rclone config" in a terminal, same conf file.
     public static readonly JsonArray Kinds = new() {
-        K("drive", "Google Drive", "oauth", "Signs in through your browser (Google's own page). Bedrock only asks for access to files it creates.", "unsafe"),
+        K("drive", "Google Drive", "oauth", "Signs in through your browser (Google's own page). Bedrock only asks for access to files it creates.", "unsafe", F("client_id", "Your own Google client ID (optional)", false, true), F("client_secret", "Client secret (optional)", true, true)),
         K("mega", "MEGA", "fields", "Email + password. MEGA is end-to-end encrypted on top of Bedrock's encryption.", "safe", F("user", "Email"), F("pass", "Password", true), F("2fa", "2FA code (if on)")),
         K("onedrive", "OneDrive", "oauth", "Signs in through your browser.", "caution"),
         K("dropbox", "Dropbox", "oauth", "Signs in through your browser.", "caution"),
@@ -42,7 +42,7 @@ public static class Cloud {
     };
     static JsonObject K(string type, string name, string auth, string note, string share, params JsonObject[] fields) =>
         new() { ["type"] = type, ["name"] = name, ["auth"] = auth, ["note"] = note, ["share"] = share, ["fields"] = new JsonArray(fields) };
-    static JsonObject F(string key, string label, bool secret = false) => new() { ["key"] = key, ["label"] = label, ["secret"] = secret };
+    static JsonObject F(string key, string label, bool secret = false, bool optional = false) => new() { ["key"] = key, ["label"] = label, ["secret"] = secret, ["optional"] = optional };
 
     public sealed record Result(int Code, string Out, string Err);
 
@@ -57,12 +57,17 @@ public static class Cloud {
     }
 
     public static Result Run(params string[] args) => Run(args, null, TimeSpan.FromMinutes(10));
-    public static Result Run(string[] args, string stdin, TimeSpan timeout) {
+    public static Result Run(string[] args, string stdin, TimeSpan timeout, CancellationToken ct = default) {
         var psi = Psi(args); psi.RedirectStandardInput = stdin != null;
         using var p = Process.Start(psi);
+        Recorder.Contain(p); // ends with Bedrock, never left running in the background
         if (stdin != null) { p.StandardInput.Write(stdin); p.StandardInput.Close(); }
         var o = p.StandardOutput.ReadToEndAsync(); var e = p.StandardError.ReadToEndAsync();
-        if (!p.WaitForExit((int)timeout.TotalMilliseconds)) { try { p.Kill(true); } catch { } throw new BedrockError("rclone timed out: " + string.Join(' ', args.Take(2))); }
+        // Cancel ends rclone right away (with a browser sign-in waiting, it would otherwise sit there for minutes)
+        using (ct.Register(() => { try { p.Kill(true); } catch { } })) {
+            if (!p.WaitForExit((int)timeout.TotalMilliseconds)) { try { p.Kill(true); } catch { } throw new BedrockError("rclone timed out: " + string.Join(' ', args.Take(2))); }
+        }
+        ct.ThrowIfCancellationRequested();
         return new Result(p.ExitCode, o.Result, e.Result);
     }
     static string Ok(Result r, string what) {
@@ -105,7 +110,7 @@ public static class Cloud {
     }
     public static string TypeOf(string remote) => (string)Remotes().FirstOrDefault(x => (string)x["name"] == remote)?["type"] ?? "?";
 
-    public static void Add(string type, string name, JsonObject fields, Action<string> status) {
+    public static void Add(string type, string name, JsonObject fields, Action<string> status, CancellationToken ct = default) {
         if (!Regex.IsMatch(name ?? "", @"^[A-Za-z0-9_\-]{1,32}$")) throw new BedrockError("Name it with letters, numbers, - or _ only.");
         if (Remotes().Any(r => (string)r["name"] == name)) throw new BedrockError("There's already a cloud called " + name + ".");
         var args = new List<string> { "config", "create", name, type };
@@ -122,16 +127,29 @@ public static class Cloud {
             }
         args.Add("--obscure");
         if (type is "drive" or "onedrive" or "dropbox" or "pcloud" or "box") status?.Invoke("Finish signing in in your browser...");
-        var r = Run(args.ToArray(), null, TimeSpan.FromMinutes(6));
-        if (r.Code != 0) { try { Run("config", "delete", name); } catch { } throw new BedrockError("Couldn't add it: " + Last(r.Err)); }
+        Result r;
+        try { r = Run(args.ToArray(), null, TimeSpan.FromMinutes(6), ct); }
+        catch { try { Run("config", "delete", name); } catch { } throw; } // cancelled or timed out: no half-added cloud left behind
+        if (r.Code != 0) { try { Run("config", "delete", name); } catch { } throw new BedrockError(Friendly(type, Last(r.Err))); }
         // onedrive needs a drive picked; rclone's defaults pick the personal drive. Check it actually works:
         status?.Invoke("Checking the connection...");
         EnsureEncrypted();
-        var t = Run(new[] { "mkdir", $"{name}:{Root}" }, null, TimeSpan.FromMinutes(2));
+        Result t;
+        try { t = Run(new[] { "mkdir", $"{name}:{Root}" }, null, TimeSpan.FromMinutes(2), ct); }
+        catch (OperationCanceledException) { try { Run("config", "delete", name); } catch { } throw; }
         if (t.Code != 0) throw new BedrockError("Added, but the test failed: " + Last(t.Err) + " (fix it with rclone config in a terminal, or remove and add again)");
     }
 
-    public static void Remove(string name) => Ok(Run("config", "delete", name), "Removing");
+    /// rclone's errors for the usual sign-in problems, in plain words
+    static string Friendly(string type, string err) {
+        if (err.Contains("rate_limit_exceeded") || err.Contains("rateLimitExceeded"))
+            return "Google is limiting sign-ins for rclone's shared app right now (not your VPN). Try later, or use your own Google client ID (the optional fields).";
+        if (err.Contains("access_denied")) return "Sign-in was cancelled or denied in the browser.";
+        if (err.Contains("address already in use") || err.Contains("53682")) return "Another sign-in is still waiting in the background. Wait a moment and try again.";
+        return "Couldn't add it: " + err;
+    }
+
+    public static void Remove(string name) { Ok(Run("config", "delete", name), "Removing"); CloudKeys.Forget(name); }
 
     public static JsonObject About(string name) {
         var r = Run(new[] { "about", name + ":", "--json" }, null, TimeSpan.FromSeconds(40));
@@ -140,6 +158,12 @@ public static class Cloud {
     }
 
     /// every .rock under Bedrock/ on a remote
+    /// size of one file in a cloud (null if it isn't there)
+    public static long? SizeOf(string name, string path) {
+        var r = Run(new[] { "lsjson", "--stat", $"{name}:{path}" }, null, TimeSpan.FromMinutes(2));
+        if (r.Code != 0) return null;
+        try { return (long?)JsonNode.Parse(r.Out)?["Size"]; } catch { return null; }
+    }
     public static JsonArray List(string name) {
         var r = Run(new[] { "lsjson", "-R", "--files-only", $"{name}:{Root}" }, null, TimeSpan.FromMinutes(3));
         if (r.Code != 0) { if (r.Err.Contains("directory not found")) return new JsonArray(); throw new BedrockError(name + ": " + Last(r.Err)); }

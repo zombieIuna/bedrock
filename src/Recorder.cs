@@ -21,6 +21,8 @@ public static class Recorder {
     static AudioPump desk, mic;
     static readonly List<Piece> pieces = new();       // finished pieces, oldest first
     static Rec current;
+    static readonly List<Rec> finishing = new(); // stopped, still writing their last piece
+    public static int Saving; // recordings being saved in the background
     static Thread watcher; static volatile bool stopping;
     public static string LastError;
 
@@ -30,6 +32,8 @@ public static class Recorder {
         // pauses: each stretch of video between breaks is its own file, joined at the end with clean timestamps
         public byte[] Header; public List<string> Parts = new(); public List<double> PartDur = new(); public bool NewPart;
         public List<Brk> Breaks = new(); public Brk Open; public bool StopPaused;
+        public DateTime? StopAt; // stopped: only pieces from before this go in
+        public Dictionary<string, (JsonObject Game, double Sec)> Seen = new(); public JsonArray GameLog = new();
     }
     /// a pause: when, why (your words), and what happened meanwhile - keyboard/mouse activity (only whether there
     /// was any, and whether the game was in front - never which keys) and Roblox server changes
@@ -42,7 +46,7 @@ public static class Recorder {
             void D(string k, JsonNode v) { if (c[k] == null) c[k] = v; }
             D("dir", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Bedrock"));
             D("fps", 60); D("quality", 23); D("bufferMin", 5); D("buffer", false); D("desktopAudio", true); D("mic", false);
-            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8"); D("hkPanel", "Ctrl+Shift+F9"); D("hkPause", "Ctrl+F9"); D("panelAuto", 20);
+            D("monitor", 0); D("encoder", "auto"); D("hkClip", "F8"); D("hkRecord", "Ctrl+F8"); D("hkPre", "Ctrl+Shift+F8"); D("hkPanel", "Ctrl+Shift+F9"); D("hkPause", "Ctrl+F9"); D("offload", true); D("offloadGb", 10); D("panelAuto", 20);
             // the first defaults clashed with NVIDIA's overlay (Alt+F9 / Alt+F10)
             if ((string)c["hkClip"] == "Alt+F10" && (string)c["hkRecord"] == "Alt+F9") { c["hkClip"] = "F8"; c["hkRecord"] = "Ctrl+F8"; c["hkPre"] = "Ctrl+Shift+F8"; }
             D("usernameMode", "show"); D("lockAfter", false);
@@ -253,18 +257,20 @@ public static class Recorder {
             while (pieces.Count > 2) {
                 var p = pieces[0];
                 var age = (DateTime.Now - p.Wall).TotalSeconds - p.Dur;
-                bool heldByRec = current != null && current.NextPiece <= Dropped;
+                bool heldByRec = (current != null && current.NextPiece <= Dropped) || finishing.Any(f => f.NextPiece <= Dropped);
                 if (age < keep || heldByRec) break;
                 try { File.Delete(p.File); } catch { }
                 pieces.RemoveAt(0); Dropped++;
             }
         }
     }
-    static void Append() {
+    static void Append() { lock (gate) if (current != null) AppendTo(current); }
+    static void AppendTo(Rec r) {
         lock (gate) {
-            var r = current; if (r == null) return;
             while (r.NextPiece < Dropped + pieces.Count) {
                 var p = pieces[r.NextPiece - Dropped];
+                if (r.StopAt is DateTime sa && p.Wall >= sa) break; // started after you pressed stop
+                if (r.Header == null) { r.Header = Init(); r.Out.Write(r.Header); } // the capture's header is complete once its first piece is
                 // during a pause: skip the piece (the one in progress when you pause/resume is kept)
                 bool inBreak = (r.Open != null && p.Wall >= r.Open.From) || (r.StopPaused && p.Wall >= r.Breaks[^1].From) || r.Breaks.Any(b => p.Wall >= b.From && p.Wall.AddSeconds(p.Dur) <= b.To);
                 if (inBreak) { r.NextPiece++; if (r.Wrote) r.NewPart = true; continue; }
@@ -329,39 +335,49 @@ public static class Recorder {
     public static JsonObject Preview(string mode, JsonObject game, JsonObject meta) => NewSession(mode, game, meta);
 
     public static JsonObject Start(string mode, JsonObject game, JsonObject meta, JsonObject preset = null, bool nextPiece = false) {
-        EnsureEngine();
-        // the capture's header piece appears within a second of starting
-        var header = Init();
+        EnsureEngine(); // no waiting for the capture's first piece: the recording starts now, its header is added with that piece
+        Rec r;
         lock (gate) {
             if (current != null) throw new BedrockError("Already recording.");
             var session = preset ?? NewSession(mode, game, meta);
             var path = OutPath(session, mode == "prerecord" ? "Verified" : mode == "detailed" ? "Session" : "Recording");
-            var r = new Rec { Session = session, Path = path, Started = DateTime.Now, Out = new FileStream(path + ".part", FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20) };
-            r.Out.Write(header); r.Header = header; r.Parts.Add(path + ".part"); r.PartDur.Add(0);
+            r = new Rec { Session = session, Path = path, Started = DateTime.Now, Out = new FileStream(path + ".part", FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20) };
+            r.Parts.Add(path + ".part"); r.PartDur.Add(0);
             // normally from the piece in progress right now (so the last seconds are kept); for a verified recording
             // from the next one, which starts after the panel is on screen
             r.NextPiece = Dropped + pieces.Count + (nextPiece ? 1 : 0);
             current = r;
             session["started"] = DateTime.Now.ToString("o");
         }
+        new Thread(() => WatchGame(r)) { IsBackground = true, Name = "rec-game" }.Start();
         Event?.Invoke(new JsonObject { ["type"] = "recState" });
-        return (JsonObject)current.Session.DeepClone();
+        return (JsonObject)r.Session.DeepClone();
     }
 
-    public static JsonObject Stop(JsonObject extra = null) {
-        Rec r;
-        lock (gate) { r = current; if (r == null) throw new BedrockError("Not recording."); }
-        var stopAt = DateTime.Now;
-        lock (gate) if (r.Open != null) { r.Open.To = stopAt; r.Breaks.Add(r.Open); r.Open = null; r.StopPaused = true; } // stopped while paused: nothing after the pause is kept
+    /// Stops at once (a new recording can start straight away); the last piece is then written and the file is
+    /// finished in the calling thread. `captured` runs as soon as the last frame is in (the verified panel goes then).
+    public static JsonObject Stop(JsonObject extra = null, Action captured = null) {
+        Rec r; var stopAt = DateTime.Now;
+        lock (gate) {
+            r = current ?? throw new BedrockError("Not recording.");
+            current = null; r.StopAt = stopAt; finishing.Add(r); Saving++;
+            if (r.Open != null) { r.Open.To = stopAt; r.Breaks.Add(r.Open); r.Open = null; r.StopPaused = true; } // stopped while paused: nothing after the pause is kept
+        }
+        Event?.Invoke(new JsonObject { ["type"] = "recState", ["finishing"] = true });
+        try { return StopFinish(r, stopAt, extra, captured); }
+        finally { lock (gate) { finishing.Remove(r); Saving--; } Event?.Invoke(new JsonObject { ["type"] = "recState" }); }
+    }
+    static JsonObject StopFinish(Rec r, DateTime stopAt, JsonObject extra, Action captured) {
         for (int i = 0; i < 70; i++) { lock (gate) { if (pieces.Count > 0 && pieces[^1].Wall.AddSeconds(pieces[^1].Dur) >= stopAt.AddSeconds(-0.5)) break; } Thread.Sleep(100); }
-        Append();
-        lock (gate) { current = null; r.Out.Dispose(); }
+        lock (gate) { AppendTo(r); r.Out.Dispose(); finishing.Remove(r); }
+        try { captured?.Invoke(); } catch { }
         r.Session["ended"] = (r.Wrote ? r.Ended : stopAt).ToString("o");
         r.Session["duration"] = Math.Round((stopAt - r.Started).TotalSeconds, 1);
         if (extra != null) foreach (var (k, v) in extra) r.Session[k] = v?.DeepClone();
-        if (!((bool?)Cfg["buffer"] ?? false)) StopEngine();
-        Event?.Invoke(new JsonObject { ["type"] = "recState", ["finishing"] = true });
+        lock (gate) if (!((bool?)Cfg["buffer"] ?? false) && current == null && finishing.Count == 0) StopEngine();
         if (r.Breaks.Count > 0) r.Session["breaks"] = BreakInfo(r);
+        DecideGame(r);
+        if (r.Header == null) { foreach (var f in r.Parts) try { File.Delete(f); } catch { } throw new BedrockError("Stopped before anything was recorded."); }
         var parts = r.Parts.Where(f => File.Exists(f) && new FileInfo(f).Length > r.Header.Length).ToList();
         if (parts.Count <= 1) { if (parts.Count == 1 && parts[0] != r.Path + ".part") File.Move(parts[0], r.Path + ".part", true); Rewrap(r.Path + ".part", r.Path); }
         else Join(r, parts);
@@ -389,11 +405,72 @@ public static class Recorder {
             return new JsonObject {
                 ["running"] = Running, ["recording"] = current != null, ["buffer"] = (bool?)Cfg["buffer"] ?? false,
                 ["mode"] = (string)current?.Session["mode"], ["since"] = current?.Started.ToString("o"),
-                ["paused"] = current?.Open?.From.ToString("o"), ["pauseReason"] = current?.Open?.Reason, ["breaks"] = current?.Breaks.Count ?? 0,
+                ["paused"] = current?.Open?.From.ToString("o"), ["pauseReason"] = current?.Open?.Reason, ["breaks"] = current?.Breaks.Count ?? 0, ["saving"] = Saving,
                 ["bufferSec"] = Math.Round(pieces.Sum(p => p.Dur)), ["bufferBytes"] = pieces.Sum(p => p.Size),
                 ["recBytes"] = current?.Out.Length ?? 0, ["encoder"] = encoderCache, ["ffmpeg"] = FfMpeg != null, ["error"] = LastError,
                 ["session"] = current?.Session.DeepClone(),
             };
+        }
+    }
+
+    // ---------------- which game this recording is of ----------------
+    static string GameKey(JsonObject g) => g?["placeId"] != null ? "place:" + g["placeId"] : "name:" + ((string)g?["name"] ?? "Desktop");
+    static bool IsDesk(JsonObject g) => g == null || ((string)g["name"] ?? "Desktop") == "Desktop";
+    static bool IsGame(JsonObject g) => !IsDesk(g) && g["platform"] != null; // Roblox / Minecraft, not "whatever app is in front"
+
+    /// every few seconds: what's being played. Starting without a game and then joining one makes it that game's
+    /// recording right away (the verified panel switches too); at the end the game played longest wins.
+    static void WatchGame(Rec r) {
+        string lastKey = null;
+        while (true) {
+            Thread.Sleep(4000);
+            lock (gate) if (current != r) break;
+            if (r.Open != null) continue; // on a break
+            JsonObject g; try { g = GuessGame(); } catch { continue; }
+            if (!IsGame(g)) { lastKey = null; continue; }
+            var k = GameKey(g);
+            lock (gate) r.Seen[k] = (g, (r.Seen.TryGetValue(k, out var x) ? x.Sec : 0) + 4);
+            if (k == lastKey && !IsGame(r.Session["game"] as JsonObject)) SetGame(r, g, "joined");
+            lastKey = k;
+        }
+    }
+    static void SetGame(Rec r, JsonObject g, string how) {
+        string from;
+        lock (gate) {
+            var old = r.Session["game"] as JsonObject; from = (string)old?["name"] ?? "Desktop";
+            if (GameKey(old) == GameKey(g)) return;
+            var ng = new JsonObject(); foreach (var k in new[] { "platform", "name", "fullName", "placeId", "universeId", "rootPlaceId", "creator", "icon", "iconUrl", "version", "exe" }) if (g[k] != null) ng[k] = g[k].DeepClone();
+            r.Session["game"] = ng;
+            r.GameLog.Add(new JsonObject { ["t"] = Math.Round((DateTime.Now - r.Started).TotalSeconds), ["from"] = from, ["to"] = (string)ng["name"], ["how"] = how });
+            // the account too, if the recording started before Roblox knew who you are
+            if (r.Session["account"] == null && (string)ng["platform"] == "Roblox") {
+                try {
+                    var cur = Roblox.Current();
+                    if (cur["userId"] != null) r.Session["account"] = AccountKey("Roblox", "id:" + cur["userId"]);
+                    if (r.Session["username"] == null && (string)cur["username"] is string un) {
+                        r.Session["username"] = un;
+                        if ((string)r.Session["usernameMode"] == "hash") { r.Session["usernameSalt"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant(); r.Session["usernameSha256"] = UserHash(un, (string)r.Session["usernameSalt"]); }
+                    }
+                } catch { }
+            }
+        }
+        Event?.Invoke(new JsonObject { ["type"] = "recGame", ["game"] = (string)g["name"], ["from"] = from, ["how"] = how });
+    }
+    /// at the end: if another game clearly took most of the time, it's that game's recording. Then the file is
+    /// written into that game's folder.
+    static void DecideGame(Rec r) {
+        var cur = r.Session["game"] as JsonObject; var ck = GameKey(cur);
+        var best = r.Seen.Where(kv => IsGame(kv.Value.Game)).OrderByDescending(kv => kv.Value.Sec).FirstOrDefault();
+        double curSec = r.Seen.TryGetValue(ck, out var c) ? c.Sec : 0;
+        if (best.Value.Game != null && best.Key != ck && (!IsGame(cur) || (best.Value.Sec >= 60 && best.Value.Sec > curSec * 2))) SetGame(r, best.Value.Game, "played most");
+        if (r.GameLog.Count > 0) r.Session["gameChanges"] = r.GameLog.DeepClone();
+        if (r.Seen.Count > 1) r.Session["gameTime"] = new JsonArray(r.Seen.Values.Where(v => IsGame(v.Game)).OrderByDescending(v => v.Sec).Take(6).Select(v => (JsonNode)new JsonObject { ["name"] = (string)v.Game["name"], ["seconds"] = v.Sec }).ToArray());
+        var dir = GameDir(r.Session["game"] as JsonObject);
+        if (!string.Equals(Path.GetDirectoryName(r.Path), dir, StringComparison.OrdinalIgnoreCase)) {
+            Directory.CreateDirectory(dir);
+            var np = Path.Combine(dir, Path.GetFileName(r.Path));
+            for (int i = 2; File.Exists(np); i++) np = Path.Combine(dir, Path.GetFileNameWithoutExtension(r.Path) + $" ({i}).mp4");
+            r.Path = np;
         }
     }
 
@@ -491,9 +568,13 @@ public static class Recorder {
         return s;
     }
     static string Safe(string s) { var bad = Path.GetInvalidFileNameChars(); var o = new string((s ?? "").Select(c => bad.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.'); return o.Length == 0 ? "Other" : o.Length > 60 ? o[..60] : o; }
+    /// where a game's recordings go: <folder>\Games\<game>; anything that isn't a game in <folder>\Desktop
+    public static string GameDir(JsonObject g) {
+        var name = (string)g?["name"] ?? "Desktop"; var root = (string)Cfg["dir"];
+        return name == "Desktop" ? Path.Combine(root, "Desktop") : Path.Combine(root, "Games", Safe(name));
+    }
     static string OutPath(JsonObject s, string kind) {
-        var game = (string)s["game"]?["name"] ?? "Desktop";
-        var dir = Path.Combine((string)Cfg["dir"], Safe(game));
+        var dir = GameDir(s["game"] as JsonObject);
         Directory.CreateDirectory(dir);
         var p = Path.Combine(dir, $"{DateTime.Now:yyyy-MM-dd HH-mm-ss} {kind}.mp4");
         return p;
@@ -550,7 +631,7 @@ public static class Recorder {
         return session;
     }
     /// metaSha256 covers the recorded facts; title/description/tags can be edited later without breaking it
-    static string Canon(JsonObject s) { var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock", "account" }) c.Remove(k); return c.ToJsonString(); }
+    static string Canon(JsonObject s) { var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock", "account", "filedUnder", "offloaded", "keepLocal" }) c.Remove(k); return c.ToJsonString(); }
     public static string AccountKey(string platform, string who) {
         var c = Cfg; var k = (string)c["accountKey"];
         if (k == null) { k = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)); c["accountKey"] = k; try { Store.SaveSettings(); } catch { } }
@@ -581,14 +662,18 @@ public static class Sessions {
     static readonly string P = Path.Combine(Store.Dir, "sessions.bin");
     static List<JsonObject> list;
     static List<JsonObject> L => list ??= (Vault.ReadJson(P, "sessions") as JsonArray)?.OfType<JsonObject>().Select(x => (JsonObject)x.DeepClone()).ToList() ?? new();
-    public static JsonArray All() { lock (P) return new JsonArray(L.Where(s => File.Exists((string)s["file"] ?? "")).Select(s => (JsonNode)s.DeepClone()).ToArray()); }
+    public static JsonArray All() { lock (P) return new JsonArray(L.Where(s => s["offloaded"] != null || File.Exists((string)s["file"] ?? "")).Select(s => (JsonNode)s.DeepClone()).ToArray()); }
+    /// the video moved to a cloud (or came back): the list keeps it either way
+    public static void SetOffloaded(string id, JsonObject off) {
+        lock (P) { var s = L.FirstOrDefault(x => (string)x["id"] == id); if (s == null) return; if (off == null) s.Remove("offloaded"); else s["offloaded"] = off; Save(); }
+    }
     static readonly List<JsonObject> pending = new(); // recorded while Bedrock was locked
     public static void Add(JsonObject s) { lock (P) { if (!Vault.Unlocked) { pending.Add((JsonObject)s.DeepClone()); return; } L.Insert(0, (JsonObject)s.DeepClone()); Save(); } }
     public static void Flush() { lock (P) { if (pending.Count == 0 || !Vault.Unlocked) return; foreach (var s in pending) L.Insert(0, s); pending.Clear(); Save(); } }
     public static void Update(string id, JsonObject fields) {
         lock (P) {
             var s = L.FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Session not found.");
-            foreach (var (k, v) in fields) if (k is "title" or "description" or "tags" or "markers" or "rock") s[k] = v?.DeepClone();
+            foreach (var (k, v) in fields) if (k is "title" or "description" or "tags" or "markers" or "rock" or "keepLocal") s[k] = v?.DeepClone();
             Save();
             Recorder.WriteInfo(s);
         }
@@ -603,6 +688,51 @@ public static class Sessions {
         }
     }
     public static void Unload() { list = null; }
+
+    /// file a recording under another game (drag it onto that game). The recorded game - part of its proof -
+    /// stays as it was; this only changes where it's listed and which folder the files are in.
+    public static JsonObject FileUnder(string id, JsonObject game) {
+        lock (P) {
+            var s = L.FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Session not found.");
+            var rec = s["game"] as JsonObject;
+            bool same = game == null || ((string)game["name"] == (string)rec?["name"] && game["placeId"]?.ToString() == rec?["placeId"]?.ToString());
+            if (same) s.Remove("filedUnder");
+            else {
+                var g = new JsonObject(); foreach (var k in new[] { "platform", "name", "placeId", "universeId", "icon", "iconUrl" }) if (game[k] != null) g[k] = game[k].DeepClone();
+                s["filedUnder"] = g;
+            }
+            MoveFiles(s, Recorder.GameDir((s["filedUnder"] ?? s["game"]) as JsonObject));
+            Save(); Recorder.WriteInfo(s);
+            return (JsonObject)s.DeepClone();
+        }
+    }
+    static void MoveFiles(JsonObject s, string dir) {
+        var f = (string)s["file"]; if (f == null || !File.Exists(f)) return;
+        var old = Path.GetDirectoryName(f);
+        if (string.Equals(old, dir, StringComparison.OrdinalIgnoreCase)) return;
+        Directory.CreateDirectory(dir);
+        var nf = Path.Combine(dir, Path.GetFileName(f));
+        for (int i = 2; File.Exists(nf); i++) nf = Path.Combine(dir, Path.GetFileNameWithoutExtension(f) + $" ({i}).mp4");
+        File.Move(f, nf); s["file"] = nf;
+        var info = Path.ChangeExtension(f, ".bedrock.json"); if (File.Exists(info)) try { File.Move(info, Path.ChangeExtension(nf, ".bedrock.json"), true); } catch { }
+        var th = (string)s["thumb"]; if (th != null && File.Exists(th)) try { var nt = Path.ChangeExtension(nf, ".jpg"); File.Move(th, nt, true); s["thumb"] = nt; } catch { }
+        try { if (!Directory.EnumerateFileSystemEntries(old).Any()) Directory.Delete(old); } catch { }
+    }
+    /// once: recordings saved before the Games folder existed move into <folder>\Games\<game> (or Desktop)
+    public static int Tidy() {
+        int n = 0;
+        lock (P) {
+            foreach (var s in L) {
+                try {
+                    var want = Recorder.GameDir((s["filedUnder"] ?? s["game"]) as JsonObject);
+                    var f = (string)s["file"];
+                    if (f != null && File.Exists(f) && !string.Equals(Path.GetDirectoryName(f), want, StringComparison.OrdinalIgnoreCase)) { MoveFiles(s, want); n++; }
+                } catch (Exception e) { Store.Log("tidy: " + e.Message); }
+            }
+            if (n > 0) Save();
+        }
+        return n;
+    }
     static void Save() => Vault.WriteJson(P, new JsonArray(L.Select(x => (JsonNode)x.DeepClone()).ToArray()), "sessions");
 }
 

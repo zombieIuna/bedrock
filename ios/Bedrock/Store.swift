@@ -15,6 +15,7 @@ struct Note: Codable, Identifiable, Equatable, Hashable {
     var pinned: Bool?
     var deleted: Bool?
     var dirty: Bool? // changed here, not yet on the PC
+    var parent: String? // a note this one sits inside (set by dragging on the PC)
 
     var displayTitle: String { (title ?? "").isEmpty ? "Untitled" : title! }
     var allTags: [String] {

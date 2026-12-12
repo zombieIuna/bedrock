@@ -18,6 +18,14 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
   stops a fast recording that needs no input. Roblox is detected from the client's own log (place id, universe,
   account), with the game's name and icon from Roblox's public API. Every video gets a SHA-256, an info file with
   its own hash, the place id hashed, and the username shown, hidden or hashed with a private salt.
+- **Knows the game**: start recording before you join and it becomes that game's recording the moment you
+  join (the verified panel switches too); at the end the game you played longest wins. Files go to
+  `Games\<game>\`; drag a video onto another game to file it there (its recorded game and proof don't change).
+- **Keeps the disk free**: under 10 GB free (adjustable), the oldest recordings are encrypted into the cloud
+  with the most room, the copy there is checked, and only then deleted here. They stay listed; opening one
+  brings it back and checks its SHA-256.
+- **Instant hotkeys**: start/stop answer immediately; recording begins without waiting for the first piece,
+  and saving happens in the background.
 - **Pause** (**Ctrl+F9**): breaks are cut out of the video (joined with continuous timestamps, a chapter at
   each break, with the reason you type). While paused Bedrock notes only whether there was keyboard/mouse input
   with the game in front (never which keys) and whether you left the Roblox server, so the proof can show no

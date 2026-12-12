@@ -15,6 +15,8 @@ wv?.addEventListener('message', e => {
   if (m.type !== 'rec' || !S.unlocked) return;
   const ev = m.event;
   if (ev.type === 'recSaved') { S.sessions.unshift(ev.session); }
+  if (ev.type === 'offloaded') { loadSessions().then(() => { if (['recordings', 'recgame', 'session'].includes(tab()?.view)) rerender(); renderSide(); }); return; }
+  if (ev.type === 'recGame') notice(`Recording ${ev.game}${ev.how === 'joined' ? ' - picked up when you joined' : ''}`);
   if (ev.type === 'backedUp') { loadSessions().then(() => typeof refreshIndex === 'function' && refreshIndex()).then(() => { if (['recordings', 'recgame', 'session'].includes(tab()?.view)) rerender(); renderSide(); }); return; }
   loadRec().then(() => { if (['record', 'recordings', 'recgame', 'session'].includes(tab()?.view)) rerender(); if (S.sideMode === 'recordings') renderSide(); });
 });
@@ -33,7 +35,8 @@ renderStatus = function () {
   const st = $('#status'); if (!st || !S.rec) return;
   if (S.rec.recording && S.rec.paused) st.insertAdjacentHTML('afterbegin', `<span class="si click" style="color:var(--warn);font-weight:600" data-act="go" data-arg="record">${ic('pause')}PAUSED</span>`);
   else if (S.rec.recording) st.insertAdjacentHTML('afterbegin', `<span class="si click rec-pill" data-act="go" data-arg="record"><i class="rec-dot"></i><span id="rec-status">REC ${dur((Date.now() - new Date(S.rec.since)) / 1000)}</span></span>`);
-  else if (S.rec.running) st.insertAdjacentHTML('afterbegin', `<span class="si click" data-act="go" data-arg="record" title="Replay buffer is on">${ic('clock')}buffer ${dur(S.rec.bufferSec)}</span>`);
+  if (S.rec.saving) st.insertAdjacentHTML('afterbegin', `<span class="si" title="Finishing in the background">${ic('clock')}saving ${S.rec.saving}…</span>`);
+  if (!S.rec.recording && S.rec.running) st.insertAdjacentHTML('afterbegin', `<span class="si click" data-act="go" data-arg="record" title="Replay buffer is on">${ic('clock')}buffer ${dur(S.rec.bufferSec)}</span>`);
 };
 
 function gameCard(g, f) {
@@ -77,9 +80,9 @@ const acctName = (key, list = []) => S.rec?.cfg?.accounts?.[key]?.name || list.f
 function libGroups(list) {
   const games = {};
   for (const s of list) {
-    const name = s.game?.name || 'Desktop';
-    const g = games[name] ||= { name, game: s.game, list: [], accounts: {} };
-    g.list.push(s); if (!g.game?.icon && s.game?.icon) g.game = s.game;
+    const gm = s.filedUnder || s.game; const name = gm?.name || 'Desktop';
+    const g = games[name] ||= { name, game: gm, list: [], accounts: {} };
+    g.list.push(s); if (!g.game?.icon && gm?.icon) g.game = gm;
     (g.accounts[s.account || ''] ||= []).push(s);
   }
   return Object.values(games).sort((a, b) => a.name === 'Desktop' ? 1 : b.name === 'Desktop' ? -1 : a.name.localeCompare(b.name));
@@ -99,11 +102,11 @@ function needSessions(t) {
 function sesCard(s, remote) {
   const thumb = remote ? peerThumbs[s.peer + ':' + s.id] : media(s.thumb);
   const id = remote ? `peer:${s.peer}:${s.id}` : s.id;
-  return `<div class="vcard" data-act="session" data-arg="${esc(id)}" data-sid="${esc(id)}">
+  return `<div class="vcard" ${remote ? '' : 'draggable="true"'} data-act="session" data-arg="${esc(id)}" data-sid="${esc(id)}">
     <div class="vc-thumb">${thumb ? `<img src="${thumb}" alt="" loading="lazy">` : remote ? `<img data-pthumb="${esc(s.peer)}:${esc(s.id)}" alt="">` : ''}
       <span class="ses-dur">${dur(s.duration)}</span>
       ${s.mode === 'prerecord' ? `<span class="ses-badge">${ic('shield')}Verified</span>` : s.mode === 'clip' ? `<span class="ses-badge clip">Clip</span>` : ''}
-      ${!remote && backedUp(s) ? `<span class="vc-bk" title="Backed up, encrypted">${ic('cloud')}</span>` : ''}
+      ${!remote && s.offloaded ? `<span class="vc-bk off" title="In ${esc(s.offloaded.remote)}, encrypted - opens from there">${ic('cloud')}in the cloud</span>` : !remote && backedUp(s) ? `<span class="vc-bk" title="Backed up, encrypted">${ic('cloud')}</span>` : ''}
     </div>
     <div class="vc-body">
       <div class="vc-t">${esc(sesTitle(s))}</div>
@@ -129,13 +132,14 @@ VIEWS.recordings = {
         <button class="btn ghost" data-act="reveal" data-arg="${esc(c.dir)}">${ic('folderopen')}Open folder</button>
         ${st.recording ? `${st.paused ? `<button class="btn primary" data-act="recResume">${ic('play')}Resume</button>` : `<button class="btn" data-act="recPause">${ic('pause')}Pause</button>`}<button class="btn danger" data-act="recStop"><i class="rec-dot"></i>Stop · <span id="rec-clock" class="mono">${dur((Date.now() - new Date(st.since)) / 1000)}</span></button>` : `<button class="btn primary" data-act="go" data-arg="record">${ic('play')}Record</button>`}
       </div>
-      ${groups.length ? `<div class="gfolders">${groups.map(g => { const accts = Object.keys(g.accounts).filter(Boolean).length; const last = sortSes(g.list).at(recSort() === 'old' ? -1 : 0);
-        return `<div class="gfolder" data-act="recGame" data-arg="${esc(g.name)}" data-game="${esc(g.name)}">
+      ${st.saving ? `<div class="callout info small" style="margin:10px 0">${ic('clock')} Saving ${st.saving} recording${st.saving === 1 ? '' : 's'} in the background…</div>` : ''}
+      ${groups.length ? [['Games', groups.filter(g => g.name !== 'Desktop')], ['Desktop & other apps', groups.filter(g => g.name === 'Desktop')]].filter(([, gs]) => gs.length).map(([h, gs]) => `<div class="lib-sec">${ic(h === 'Games' ? 'film' : 'monitor')}${h}<span class="faint small">${h === 'Games' ? 'drag a video onto a game to file it there' : ''}</span></div><div class="gfolders">${gs.map(g => { const accts = Object.keys(g.accounts).filter(Boolean).length; const last = sortSes(g.list).at(recSort() === 'old' ? -1 : 0);
+        return `<div class="gfolder" data-act="recGame" data-arg="${esc(g.name)}" data-game="${esc(g.name)}" data-drop-game="${esc(g.name)}">
           ${gameIcon(g.game, 'gf-icon')}
           <div class="gf-name">${esc(g.name)}</div>
           <div class="gf-s">${g.list.length} video${g.list.length === 1 ? '' : 's'} · ${dur(g.list.reduce((a, s) => a + (+s.duration || 0), 0))}${accts > 1 ? ` · ${accts} accounts` : ''}</div>
           <div class="gf-s faint">last ${esc(when2(last).toLocaleDateString(undefined, { dateStyle: 'medium' }))}</div>
-        </div>`; }).join('')}</div>`
+        </div>`; }).join('')}</div>`).join('')
       : `<div class="empty-lib">${ic('film')}<b>No recordings yet</b><span>Press <span class="kbd-hint">${esc(c.hkRecord)}</span> in a game, or turn on the replay buffer and press <span class="kbd-hint">${esc(c.hkClip)}</span> after something good happens.</span></div>`}
       ${peerSection(t)}
     </div>`;
@@ -251,6 +255,11 @@ Object.assign(ACT, {
     const v = await askText('Name this account', 'Shown only in your own lists (empty = automatic)', cur); if (v === null) return;
     S.rec = await call('accountName', { key, name: v }); rerender(); renderSide();
   },
+  sesBringBack: () => { const s = S.sessions.find(x => x.id === tab().arg); if (s) bringBack(s); },
+  sesOffload: () => { const s = S.sessions.find(x => x.id === tab().arg); if (s) offload(s); },
+  sesKeep: async () => { const s = S.sessions.find(x => x.id === tab().arg); if (!s) return; await call('sessionUpdate', { id: s.id, fields: { keepLocal: !s.keepLocal } }); await loadSessions(); rerender(); },
+  offOn: () => recSettings({ offload: !(S.rec.cfg.offload ?? true) }),
+  sesUnfile: async () => { await call('sessionFileUnder', { id: tab().arg, game: null }); await loadSessions(); renderSide(); rerender(); notice('Back under the recorded game', 'good'); },
   recPause: async () => { S.rec = { ...S.rec, ...(await call('recPause', { reason: '' })) }; notice('Paused - nothing is being recorded'); await loadRec(); rerender(); },
   recResume: async () => { const r = $('#break-reason')?.value; if (r != null) await call('recBreakNote', { reason: r }); await call('recResume'); notice('Recording again'); await loadRec(); rerender(); },
   recSettingsOpen: () => { go('settings'); setTimeout(() => ACT.jump('Recording'), 60); },
@@ -277,7 +286,7 @@ renderSide = function () {
   const list = q ? S.sessions.filter(s => [s.game?.name, s.title, s.description, acctName(s.account), MODE[s.mode]].some(x => String(x || '').toLowerCase().includes(q))) : S.sessions;
   if (!list.length) { el.innerHTML = `<div class="t-empty">${q ? 'No match.' : `No recordings yet.<br><a class="link" data-act="go" data-arg="record">Record something</a>.`}</div>`; return; }
   const cur = tab()?.view === 'session' ? tab().arg : null;
-  const item = s => `<div class="t-item ${s.id === cur ? 'on' : ''}" data-act="session" data-arg="${s.id}" data-sid="${s.id}" title="${esc(sesTitle(s) + ' · ' + sesWhen(s))}">${ic(s.mode === 'prerecord' ? 'shield' : s.mode === 'clip' ? 'clock' : 'film')}<span class="nm">${esc(s.title || when2(s).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</span><span class="meta">${dur(s.duration)}</span></div>`;
+  const item = s => `<div class="t-item ${s.id === cur ? 'on' : ''}" draggable="true" data-act="session" data-arg="${s.id}" data-sid="${s.id}" title="${esc(sesTitle(s) + ' · ' + sesWhen(s))}">${ic(s.mode === 'prerecord' ? 'shield' : s.mode === 'clip' ? 'clock' : 'film')}<span class="nm">${esc(s.title || when2(s).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</span><span class="meta">${dur(s.duration)}</span></div>`;
   el.innerHTML = libGroups(list).map(g => {
     const k = 'r:' + g.name; const closed = S.tree.closed[k] && !q; const accts = acctList(g);
     const inner = accts.map(a => {
@@ -286,7 +295,7 @@ renderSide = function () {
       return `<div class="t-folder ${ac ? 'closed' : ''}" data-act="fold" data-arg="${esc(ak)}" data-acct="${esc(a.key)}">${ic('chev', 'chev')}<span class="nm">${ic('user')}${esc(a.label)}</span><span class="meta">${a.list.length}</span></div>
         <div class="t-kids ${ac ? 'closed' : ''}">${a.list.map(item).join('')}</div>`;
     }).join('');
-    return `<div class="t-folder ${closed ? 'closed' : ''}" data-act="fold" data-arg="${esc(k)}" data-game="${esc(g.name)}">${ic('chev', 'chev')}<span class="nm">${iconOf(g.game) ? `<img class="t-gi" src="${iconOf(g.game)}" alt="">` : ''}${esc(g.name)}</span><span class="meta">${g.list.length}</span></div>
+    return `<div class="t-folder ${closed ? 'closed' : ''}" data-act="fold" data-arg="${esc(k)}" data-game="${esc(g.name)}" data-drop-game="${esc(g.name)}">${ic('chev', 'chev')}<span class="nm">${iconOf(g.game) ? `<img class="t-gi" src="${iconOf(g.game)}" alt="">` : ''}${esc(g.name)}</span><span class="meta">${g.list.length}</span></div>
       <div class="t-kids ${closed ? 'closed' : ''}">${inner}</div>`;
   }).join('');
 };
@@ -318,13 +327,24 @@ function sesMenu(id) {
     { label: 'Play in Windows player', icon: 'play', run: () => call('openPath', { path: s.file }) },
     { label: 'Show in folder', icon: 'folderopen', run: () => call('reveal', { path: s.file }) },
     '-',
+    ...(s.offloaded ? [{ label: `Bring back from ${s.offloaded.remote}`, icon: 'download', run: () => bringBack(s) }] : [
     { label: 'Save a copy…', icon: 'download', run: () => saveCopy(s) },
+    { label: 'Move to the cloud (free up space)', icon: 'cloud', run: () => offload(s) }]),
     { label: backedUp(s) ? 'Backed up (encrypted) - back up again' : 'Back up now (encrypted)', icon: 'cloud', run: () => backupNow(s) },
     { label: 'Copy video SHA-256', icon: 'hash', run: () => copy(s.sha256, 'Hash copied') },
     { label: 'Copy proof', icon: 'copy', run: () => copy(proofOf(s), 'Proof copied') },
     '-',
     { label: 'Delete', icon: 'trash', danger: true, run: () => delSession(s) },
   ];
+}
+async function offload(s) {
+  if (!await confirmBox('Move it to the cloud?', `"${esc(sesTitle(s))}" (${fmt(s.size)}) is encrypted into your cloud with the most room, the copy there is checked, and then the video is deleted from this PC. It stays in the list - open it to bring it back.`, 'Move it')) return;
+  notice('Moving to the cloud, encrypted…');
+  try { await job('sessionOffload', { id: s.id }); await loadSessions(); notice('Moved - space freed', 'good'); rerender(); renderSide(); } catch (e) { fail(e); }
+}
+async function bringBack(s) {
+  notice(`Bringing it back from ${s.offloaded.remote}…`);
+  try { await job('sessionBringBack', { id: s.id }); await loadSessions(); notice('Back on this PC - SHA-256 matches', 'good'); rerender(); renderSide(); } catch (e) { fail(e); }
 }
 async function backupNow(s) {
   notice('Backing up, encrypted…');
@@ -348,6 +368,47 @@ document.addEventListener('contextmenu', e => {
   if (!items) return;
   e.preventDefault(); e.stopImmediatePropagation();
   if (items.length) showMenu(e.clientX, e.clientY, items);
+}, true);
+
+// which game: picked up mid-recording, played most, or filed somewhere else by dragging
+function gameNote(s, remote) {
+  const ch = s.gameChanges || [], gt = s.gameTime || [];
+  if (!ch.length && !s.filedUnder && gt.length < 2) return '';
+  return `<h2>Game</h2><div class="list">
+    ${ch.map(c => `<div class="row static">${ic('film')}<div class="grow"><div class="t">${esc(c.from)} → <b>${esc(c.to)}</b></div><div class="s">${c.how === 'joined' ? `picked up at ${dur(c.t)} when you joined` : 'played most of the recording'}</div></div></div>`).join('')}
+    ${gt.length > 1 ? `<div class="row static">${ic('clock')}<div class="grow"><div class="t">Time per game</div><div class="s">${gt.map(x => `${esc(x.name)} ${dur(x.seconds)}`).join(' · ')}</div></div></div>` : ''}
+    ${s.filedUnder ? `<div class="row static">${ic('folderopen')}<div class="grow"><div class="t">Filed under ${esc(s.filedUnder.name)}</div><div class="s">You moved it there. The recorded game (${esc(s.game?.name || 'Desktop')}) is unchanged in its proof.</div></div>${remote ? '' : `<button class="btn sm ghost" data-act="sesUnfile">Put back</button>`}</div>` : ''}
+  </div>`;
+}
+// drag a video (library card or sidebar row) onto a game folder to file it there
+let recDrag = null;
+document.addEventListener('dragstart', e => {
+  const v = e.target.closest?.('[data-sid]'); if (!v || v.dataset.sid.startsWith('peer:')) return;
+  recDrag = v.dataset.sid; e.dataTransfer.setData('text/x-bedrock-session', recDrag); e.dataTransfer.effectAllowed = 'move';
+  setTimeout(() => recDrag && v.classList.add('dragging'));
+});
+document.addEventListener('dragend', () => { recDrag = null; $$('.dragging,.drop-in').forEach(x => x.classList.remove('dragging', 'drop-in')); }, true);
+document.addEventListener('dragover', e => {
+  if (!recDrag) return;
+  const t = e.target.closest('[data-drop-game]');
+  $$('[data-drop-game].drop-in').forEach(x => x !== t && x.classList.remove('drop-in'));
+  if (!t) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = 'move'; t.classList.add('drop-in');
+}, true);
+document.addEventListener('drop', async e => {
+  if (!recDrag) return;
+  const t = e.target.closest('[data-drop-game]'), id = recDrag; recDrag = null;
+  $$('.dragging,.drop-in').forEach(x => x.classList.remove('dragging', 'drop-in'));
+  if (!t) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const s = S.sessions.find(x => x.id === id); if (!s) return;
+  const to = libGroups(S.sessions).find(g => g.name === t.dataset.dropGame); if (!to) return;
+  if ((s.filedUnder || s.game)?.name === to.name) return;
+  try {
+    await call('sessionFileUnder', { id, game: to.name === (s.game?.name || 'Desktop') ? null : (to.game || { name: 'Desktop' }) });
+    await loadSessions(); renderSide(); rerender();
+    notice(`Moved to ${to.name}`, 'good');
+  } catch (err) { fail(err); }
 }, true);
 
 // breaks: where, why, and what happened meanwhile
@@ -418,11 +479,16 @@ VIEWS.session = {
         ${remote ? `<button class="btn primary" data-act="sesDownload">${ic('download')}Download</button>` : `<button class="btn" data-act="sesSave">${ic('check')}Save</button>`}
       </div>
       ${remote ? `<div class="ses-remote">${peerThumbs[s.peer + ':' + s.id] ? `<img src="${peerThumbs[s.peer + ':' + s.id]}" alt="">` : ''}<div>${ic('drive')} Recorded on <b>${esc(s.pc)}</b>. <a class="link" data-act="sesDownload">Download it</a> to watch it here - its SHA-256 below proves the copy is the same video.</div></div>`
+        : s.offloaded ? `<div class="ses-remote">${s.thumb ? `<img src="${media(s.thumb)}" alt="">` : ''}<div>${ic('cloud')} Moved to <b>${esc(s.offloaded.remote)}</b> (encrypted) on ${esc(new Date(s.offloaded.at).toLocaleDateString())} to keep space free on this PC.
+            <div class="btns" style="margin-top:8px"><button class="btn primary" data-act="sesBringBack">${ic('download')}Bring it back · ${fmt(s.offloaded.size || s.size)}</button></div>
+            <div class="small muted">Its SHA-256 is checked against the one recorded before it's put back.</div></div></div>`
         : `<video class="ses-video" controls preload="metadata" src="${media(s.file)}"></video>`}
       ${remote ? (s.description ? `<p style="white-space:pre-wrap">${esc(s.description)}</p>` : '') : `<textarea class="in sp-desc" data-m="desc" placeholder="Description - what happened, rules, anything a viewer should know">${esc(f.desc)}</textarea>`}
       ${remote ? '' : `<div class="btns">
-        <button class="btn ghost" data-act="sesCopy">${ic('download')}Save a copy…</button>
+        ${s.offloaded ? '' : `<button class="btn ghost" data-act="sesCopy">${ic('download')}Save a copy…</button>
         <button class="btn ghost" data-act="reveal" data-arg="${esc(s.file)}">${ic('folderopen')}Show in folder</button>
+        <button class="btn ghost" data-act="sesOffload" title="Encrypt it into a cloud and delete it here; it stays in the list">${ic('cloud')}Move to the cloud</button>`}
+        ${s.offloaded ? '' : `<label class="inrow small" title="Never moved to the cloud to free up space"><input type="checkbox" data-act="sesKeep" ${s.keepLocal ? 'checked' : ''}>Always keep on this PC</label>`}
         <button class="btn ghost" data-act="sesBackup">${ic('cloud')}${rock ? 'Back up again' : 'Back up (encrypted)'}</button>
         <button class="btn ghost" data-act="copy" data-copy="${esc(proofOf(s))}" data-what="Proof copied">${ic('copy')}Copy proof</button>
         <div class="grow"></div><button class="btn danger" data-act="sesDel">${ic('trash')}Delete</button></div>`}
@@ -437,6 +503,7 @@ VIEWS.session = {
         ${prop('file', 'File', `<span class="mono small">${esc(remote ? s.file : (s.file || '').split(/[\\/]/).pop())}</span> · ${fmt(s.size)} · ${esc(s.encoder || '')} ${esc(s.fps || '')} fps`)}
         ${rock ? prop('cloud', 'Backup', `<a class="link" data-act="entry" data-arg="${esc(rock.id)}">${esc((rock.locations || []).map(l => l.kind === 'remote' ? l.remote : l.kind === 'device' ? l.name + (l.state === 'stored' ? '' : ' (waiting)') : 'this PC').join(', '))}</a>`) : ''}
       </div>
+      ${gameNote(s, remote)}
       ${breaksBlock(s)}
       ${pingBlock(s.ping)}
       ${serversBlock(s.servers)}
@@ -493,6 +560,13 @@ function recSettingsSection(t) {
     <div class="btns"><button class="btn" data-act="recSave">${ic('check')}Save hotkeys & encoder</button></div>
 
     <div class="card" style="margin:14px 0">
+      <div class="lbl">Keep space free</div>
+      <div class="switch ${c.offload ?? true ? 'on' : ''}" data-act="offOn"><span class="tg"></span><span class="sx"><span>Move old recordings to the cloud when the disk gets full</span><small>When less than the amount below is free, the oldest recordings are encrypted into your cloud with the most room, checked there, then deleted here. They stay in the list with their picture and proof - open one to bring it back. "Always keep on this PC" on a recording skips it.</small></span></div>
+      ${c.offload ?? true ? `<div class="set-grid" style="margin-top:8px"><span>Keep at least</span><select class="in sm" data-m="r.offloadGb" style="width:auto">${[5, 10, 20, 50, 100].map(v => `<option value="${v}" ${+(c.offloadGb ?? 10) === v ? 'selected' : ''}>${v} GB free</option>`).join('')}</select></div>
+      ${(S.remotes || []).length ? '' : `<p class="small" style="color:var(--warn)">No cloud connected yet - <a class="link" data-act="go" data-arg="clouds">add one</a> so there's somewhere to move them.</p>`}` : ''}
+    </div>
+
+    <div class="card" style="margin:14px 0">
       <div class="lbl">Automatic backups</div>
       ${sw('bkOn', b.on, 'Back up every recording, encrypted', 'Each new video is locked into a .rock with your chain and sent where there is room - your clouds and/or your phone. Nothing leaves this PC unencrypted.')}
       ${b.on ? `
@@ -533,6 +607,7 @@ VIEWS.settings.onChange = (k, el) => {
   if (k === 'bk.chainId') return bkSettings({ chainId: el.value });
   if (k === 'r.encoder') return recSettings({ encoder: el.value });
   if (k === 'r.panelAuto') return recSettings({ panelAuto: +el.value });
+  if (k === 'r.offloadGb') return recSettings({ offloadGb: +el.value });
   return _settingsChange?.(k, el);
 };
 

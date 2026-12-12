@@ -203,7 +203,7 @@ abstract class GlassWindow : Form {
 /// a jump, and the app list shows what was (and wasn't) running before the game started. Once the game has been in
 /// front for 20 s it shrinks to a slim badge that keeps the clock on screen.
 sealed class VerifiedPanel : GlassWindow {
-    readonly JsonObject session; readonly string gameExe;
+    readonly JsonObject session; string gameExe;
     readonly DateTime start = DateTime.Now;
     Dictionary<int, Procs.Info> known;
     readonly List<(Procs.Info info, bool started, TimeSpan at)> events = new();
@@ -226,12 +226,19 @@ sealed class VerifiedPanel : GlassWindow {
         Opacity255 = 236; Place(); if (!Visible) Show(); Render();
     }
     readonly System.Threading.Timer poll;
-    readonly Image gameIcon;
+    Image gameIcon;
     readonly Font fTitle, fSub, fCaps, fName, fBody, fSmall, fClock, fMonoS, fBadge;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
 
+    /// the recording picked up a game after it started (you joined one): new name, icon, and "game in front" check
+    public void GameChanged() {
+        var g = session["game"] as JsonObject;
+        gameExe = (string)g?["platform"] == "Roblox" ? "RobloxPlayerBeta.exe" : (string)g?["exe"] ?? gameExe;
+        try { var ic = (string)g?["icon"]; var old = gameIcon; gameIcon = ic != null && File.Exists(ic) ? Image.FromFile(ic) : null; old?.Dispose(); } catch { }
+        if (Visible) Render();
+    }
     public VerifiedPanel(JsonObject session, string gameExe, int autoShrink = 20) {
         this.session = session; this.gameExe = gameExe; this.autoShrink = autoShrink; Opacity255 = 236;
         fTitle = F(15, FontStyle.Bold); fSub = F(12); fCaps = F(11, FontStyle.Bold); fName = F(16, FontStyle.Bold); fBody = F(13);
@@ -307,7 +314,7 @@ sealed class VerifiedPanel : GlassWindow {
         var game = session["game"] as JsonObject;
         float tx = icon.Right + 12 * S, tw = gc.Right - tx - 10 * S;
         Text(g, (string)game?["name"] ?? "Game not set", fName, Ink, new RectangleF(tx, gc.Y + 10 * S, tw, 22 * S));
-        var line2 = game?["placeId"] != null ? $"{game["platform"] ?? "Roblox"}  ·  Place {game["placeId"]}" : (string)game?["platform"] ?? "Desktop";
+        var line2 = game?["placeId"] != null ? $"{game["platform"] ?? "Roblox"}  ·  Place {game["placeId"]}" : ((string)game?["name"] ?? "Desktop") == "Desktop" ? "No game yet · picks it up when you join one" : (string)game?["platform"] ?? "Desktop";
         Text(g, line2, fSmall, Dim, new RectangleF(tx, gc.Y + 31 * S, tw, 16 * S));
         var user = (string)session["username"]; var mode = (string)session["usernameMode"]; var sha = (string)session["usernameSha256"] ?? "";
         var who = mode == "hide" || string.IsNullOrEmpty(user) && sha.Length == 0 ? "Player hidden" : mode == "hash" ? $"Player  {sha[..Math.Min(12, sha.Length)]}…  (hashed)" : $"Player  {user}";
