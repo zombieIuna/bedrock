@@ -198,6 +198,33 @@ public static class Cloud {
     public static void Move(string remote, string from, string to) => Ok(Run(new[] { "moveto", $"{remote}:{from}", $"{remote}:{to}" }, null, TimeSpan.FromMinutes(5)), "Renaming on " + remote);
     public static void Delete(string remote, string path) => Ok(Run(new[] { "deletefile", $"{remote}:{path}" }, null, TimeSpan.FromMinutes(2)), "Deleting on " + remote);
 
+    /// a byte range of a remote file (rclone cat --offset/--count: the cloud sends only those bytes)
+    public static byte[] Range(string remote, string path, long offset, long count, CancellationToken ct = default) {
+        var psi = Psi(new[] { "cat", "--offset", offset.ToString(), "--count", count.ToString(), $"{remote}:{path}" });
+        using var p = Process.Start(psi);
+        Recorder.Contain(p);
+        var err = p.StandardError.ReadToEndAsync();
+        using var reg = ct.Register(() => { try { p.Kill(true); } catch { } });
+        var ms = new MemoryStream((int)Math.Min(count, 64L << 20));
+        p.StandardOutput.BaseStream.CopyTo(ms);
+        p.WaitForExit();
+        ct.ThrowIfCancellationRequested();
+        if (p.ExitCode != 0) throw new BedrockError(remote + ": " + Last(err.Result));
+        return ms.ToArray();
+    }
+    /// a public link to a file or folder; expire like "7d" where the cloud supports it (falls back to no expiry,
+    /// Bedrock then deletes the shared copy itself when the time is up)
+    public static (string url, bool expires) Link(string remote, string path, string expire) {
+        if (expire != null) {
+            var r = Run(new[] { "link", "--expire", expire, $"{remote}:{path}" }, null, TimeSpan.FromMinutes(2));
+            if (r.Code == 0 && r.Out.Trim().StartsWith("http")) return (r.Out.Trim(), true);
+        }
+        var r2 = Run(new[] { "link", $"{remote}:{path}" }, null, TimeSpan.FromMinutes(2));
+        if (r2.Code != 0 || !r2.Out.Trim().StartsWith("http")) throw new BedrockError($"{remote} couldn't make a link: " + Last(r2.Err));
+        return (r2.Out.Trim(), false);
+    }
+    public static void Purge(string remote, string path) => Ok(Run(new[] { "purge", $"{remote}:{path}" }, null, TimeSpan.FromMinutes(5)), "Removing from " + remote);
+
     /// streams a remote file (rclone cat) - no local copy
     public static (Process p, Stream s) Cat(string remote, string path) {
         var psi = Psi(new[] { "cat", $"{remote}:{path}" });

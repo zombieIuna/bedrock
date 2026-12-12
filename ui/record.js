@@ -15,6 +15,7 @@ wv?.addEventListener('message', e => {
   if (m.type !== 'rec' || !S.unlocked) return;
   const ev = m.event;
   if (ev.type === 'recSaved') { S.sessions.unshift(ev.session); }
+  if (ev.type === 'recPart' && ev.state === 'inCloud') notice(`Part ${ev.n} of the recording is in ${ev.remote} - still recording`);
   if (ev.type === 'offloaded') { loadSessions().then(() => { if (['recordings', 'recgame', 'session'].includes(tab()?.view)) rerender(); renderSide(); }); return; }
   if (ev.type === 'recGame') notice(`Recording ${ev.game}${ev.how === 'joined' ? ' - picked up when you joined' : ''}`);
   if (ev.type === 'backedUp') { loadSessions().then(() => typeof refreshIndex === 'function' && refreshIndex()).then(() => { if (['recordings', 'recgame', 'session'].includes(tab()?.view)) rerender(); renderSide(); }); return; }
@@ -256,6 +257,18 @@ Object.assign(ACT, {
     S.rec = await call('accountName', { key, name: v }); rerender(); renderSide();
   },
   sesBringBack: () => { const s = S.sessions.find(x => x.id === tab().arg); if (s) bringBack(s); },
+  sesPart: i => { const f = F(); f.part = +i; f.stream = null; f.autoplay = true; rerender(); },
+  sesStream: async () => {
+    const t = tab(), f = t.f; const s = S.sessions.find(x => x.id === t.arg); if (!s) return;
+    const parts = partsOf(s); const part = parts ? parts[f.part ?? 0] : null;
+    try {
+      const r = await job('streamOpen', { id: s.id, part: part && !part.last ? part.idx : -1 }, m => { if (!f.streamJob) { f.streamJob = m.id; rerender(); } });
+      f.stream = { ...r, key: parts ? 'p' + (f.part ?? 0) : 'all' };
+    } catch (e) { fail(e); } finally { f.streamJob = null; if (tab() === t) rerender(); }
+  },
+  sesShare: () => { const s = S.sessions.find(x => x.id === tab().arg); if (s) shareBox(s); },
+  shareCopy: url => copy(url, 'Link copied'),
+  shareStop: async id => { if (!await confirmBox('Stop sharing?', 'The shared copy is deleted from the cloud, so the link stops working.', 'Stop sharing', true)) return; try { S.shares = await call('shareStop', { id }); notice('Link stopped', 'good'); rerender(); } catch (e) { fail(e); } },
   sesOffload: () => { const s = S.sessions.find(x => x.id === tab().arg); if (s) offload(s); },
   sesKeep: async () => { const s = S.sessions.find(x => x.id === tab().arg); if (!s) return; await call('sessionUpdate', { id: s.id, fields: { keepLocal: !s.keepLocal } }); await loadSessions(); rerender(); },
   offOn: () => recSettings({ offload: !(S.rec.cfg.offload ?? true) }),
@@ -331,6 +344,7 @@ function sesMenu(id) {
     { label: 'Save a copy…', icon: 'download', run: () => saveCopy(s) },
     { label: 'Move to the cloud (free up space)', icon: 'cloud', run: () => offload(s) }]),
     { label: backedUp(s) ? 'Backed up (encrypted) - back up again' : 'Back up now (encrypted)', icon: 'cloud', run: () => backupNow(s) },
+    { label: 'Share a link…', icon: 'ext', run: () => shareBox(s) },
     { label: 'Copy video SHA-256', icon: 'hash', run: () => copy(s.sha256, 'Hash copied') },
     { label: 'Copy proof', icon: 'copy', run: () => copy(proofOf(s), 'Proof copied') },
     '-',
@@ -343,8 +357,49 @@ async function offload(s) {
   try { await job('sessionOffload', { id: s.id }); await loadSessions(); notice('Moved - space freed', 'good'); rerender(); renderSide(); } catch (e) { fail(e); }
 }
 async function bringBack(s) {
+  const size = +(s.offloaded.size || s.size) || 0, free = await call('diskFree', { path: s.file });
+  if (free - size < 2 * 2 ** 30) return confirmBox('Not enough room', `It's ${fmt(size)} and this drive has ${fmt(free)} free (Bedrock keeps 2 GB spare). ${BIG(s) ? 'Play it from the cloud instead, or free' : 'Free'} some space first.`, 'OK');
+  const mins = Math.max(1, Math.round(size / (8 * 2 ** 20) / 60));
+  if (!await confirmBox('Download it back?', `${fmt(size)} from ${esc(s.offloaded.remote)} - roughly ${mins} min on a fast connection. This drive will have ${fmt(free - size)} free after.${(free - size) < 12 * 2 ** 30 ? ' That\'s getting low, so it may be moved to the cloud again later.' : ''}`, 'Download')) return;
   notice(`Bringing it back from ${s.offloaded.remote}…`);
   try { await job('sessionBringBack', { id: s.id }); await loadSessions(); notice('Back on this PC - SHA-256 matches', 'good'); rerender(); renderSide(); } catch (e) { fail(e); }
+}
+function shareBox(s) {
+  const clouds = (S.remotes || []).filter(r => r.type !== 'alias');
+  if (!clouds.length) return confirmBox('No cloud to share from', 'Connect Dropbox, MEGA or another cloud in Clouds first - the shared copy goes there.', 'OK');
+  const total = (s.segments || []).reduce((a, x) => a + (+x.size || 0), +s.size || 0);
+  modal(`<h2>${ic('ext')} Share a link</h2>
+    <p class="muted">A copy of the video goes into a folder in your cloud, and anyone with the link can watch or download it until it ends. <b>This copy isn't encrypted</b> - that's what lets people watch it.</p>
+    <div class="field"><label>From</label><select class="in" id="sh-remote">${clouds.map(r => `<option value="${esc(r.name)}">${esc(r.name)} (${esc(r.label || r.type)})</option>`).join('')}</select></div>
+    <div class="field"><label>Link works for</label><div class="seg" id="sh-days">${[[1, '1 day'], [7, '1 week'], [30, '1 month'], [365, '1 year']].map(([d, l]) => `<button class="${d === 7 ? 'on' : ''}" data-d="${d}">${l}</button>`).join('')}</div></div>
+    <label class="inrow small"><input type="checkbox" id="sh-proof" checked> Include the proof file (hashes, game, times${s.username ? ', <b>your username</b>' : ''}) so people can check it</label>
+    <p class="small muted">${fmt(total)} to upload${(s.segments || []).length ? ` in ${(s.segments || []).length + 1} parts` : ''}${s.offloaded || (s.segments || []).some(x => x.rock) ? ' (parts in the cloud are decrypted on the way, nothing is saved here)' : ''}. When the time is up Bedrock deletes the copy, so the link stops working - if the PC is off then, it happens the next time Bedrock is unlocked.</p>
+    <div class="btns" style="justify-content:flex-end"><button class="btn ghost" id="sh-no">Cancel</button><button class="btn primary" id="sh-go">${ic('upload')}Upload & make the link</button></div>`, root => {
+    let days = 7;
+    root.querySelectorAll('#sh-days button').forEach(b => b.onclick = () => { days = +b.dataset.d; root.querySelectorAll('#sh-days button').forEach(x => x.classList.toggle('on', x === b)); });
+    root.querySelector('#sh-no').onclick = () => root.innerHTML = '';
+    root.querySelector('#sh-go').onclick = async () => {
+      const remote = root.querySelector('#sh-remote').value, proof = root.querySelector('#sh-proof').checked;
+      root.innerHTML = '';
+      notice('Uploading the shared copy…');
+      try {
+        const sh = await job('shareCreate', { id: s.id, remote, days, proof });
+        S.shares = await call('shares');
+        await navigator.clipboard.writeText(sh.url).catch(() => { });
+        notice(`Link copied · works until ${new Date(sh.expires).toLocaleDateString()}`, 'good');
+        if (tab()?.view === 'session') rerender();
+      } catch (e) { fail(e); }
+    };
+  });
+}
+function sharesBlock(s, remote) {
+  if (remote) return '';
+  if (!S.shares) { call('shares').then(x => { S.shares = x; if (tab()?.view === 'session') rerender(); }).catch(() => { }); return ''; }
+  const mine = S.shares.filter(x => x.session === s.id);
+  return `<h2>Share links</h2>
+    ${mine.length ? `<div class="list">${mine.map(x => `<div class="row static">${ic('ext')}<div class="grow"><div class="t mono small" style="word-break:break-all">${esc(x.url)}</div><div class="s">${esc(x.remote)} · until ${esc(new Date(x.expires).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}${x.proof ? ' · with proof' : ''}</div></div>
+      <button class="btn sm" data-act="shareCopy" data-arg="${esc(x.url)}">${ic('copy')}Copy</button><button class="btn sm ghost danger" data-act="shareStop" data-arg="${esc(x.id)}">Stop</button></div>`).join('')}</div>` : '<p class="small muted">Not shared. A link lets anyone watch it for a day, a week, a month or a year.</p>'}
+    <div class="btns"><button class="btn" data-act="sesShare">${ic('ext')}Share a link…</button></div>`;
 }
 async function backupNow(s) {
   notice('Backing up, encrypted…');
@@ -352,8 +407,11 @@ async function backupNow(s) {
   catch (e) { fail(e); }
 }
 async function delSession(s) {
-  if (!await confirmBox('Delete this recording?', `"${esc(sesTitle(s))}" from ${esc(sesWhen(s))}: the video and its info file are deleted.${backedUp(s) ? ' Its encrypted backup stays in the Vault.' : ''}`, 'Delete', true)) return;
+  // where the video itself lives in a cloud (moved there, or parts of a long recording), that copy goes too
+  const cloudOnly = [s.offloaded?.rock, ...(s.segments || []).map(x => x.rock)].filter(Boolean);
+  if (!await confirmBox('Delete this recording?', `"${esc(sesTitle(s))}" from ${esc(sesWhen(s))}: the video and its info file are deleted${cloudOnly.length ? `, and ${cloudOnly.length === 1 ? 'its copy' : `its ${cloudOnly.length} parts`} in the cloud too (that's where the video was)` : ''}.${backedUp(s) && !s.offloaded ? ' Its encrypted backup stays in the Vault.' : ''}`, 'Delete', true)) return;
   S.sessions = await call('sessionDelete', { id: s.id, files: true });
+  for (const rock of cloudOnly) job('entryDelete', { id: rock }).catch(e => fail(e));
   const ti = S.tabs.findIndex(t => t.view === 'session' && t.arg === s.id); if (ti >= 0) closeTab(ti);
   rerender(); renderSide();
 }
@@ -369,6 +427,40 @@ document.addEventListener('contextmenu', e => {
   e.preventDefault(); e.stopImmediatePropagation();
   if (items.length) showMenu(e.clientX, e.clientY, items);
 }, true);
+
+// ---------- playing: from this PC, or straight from a cloud ----------
+// Big recordings (1 GB+ or 15 min+) play from the cloud: about 20 s is loaded into memory first, then it plays
+// while the rest streams in. Smaller ones are simply downloaded back (with a warning first); a download that
+// wouldn't fit on the disk isn't offered.
+const BIG = x => (+x.size || 0) >= (1 << 30) || (+x.duration || 0) >= 900;
+function partsOf(s) {
+  const segs = s.segments || [];
+  if (!segs.length) return null;
+  const last = { n: segs.length + 1, t: segs.reduce((a, x) => a + (x.duration || 0), 0), duration: s.lastPartDuration ?? s.duration, size: s.size, local: !s.offloaded, file: s.file, offloaded: !!s.offloaded, last: true };
+  return [...segs.map((x, i) => ({ ...x, idx: i, local: !x.rock && !!x.file })), last];
+}
+function playerArea(s, f) {
+  const parts = partsOf(s);
+  const cur = parts ? parts[Math.min(f.part ?? 0, parts.length - 1)] : null;
+  const inCloud = parts ? !cur.local : !!s.offloaded;
+  const src = parts ? (cur.local ? media(cur.file) : null) : (s.offloaded ? null : media(s.file));
+  const partList = parts ? `<div class="parts">${parts.map((x, i) => `<div class="part ${i === (f.part ?? 0) ? 'on' : ''}" data-act="sesPart" data-arg="${i}">
+      <b>Part ${x.n}</b><span class="mono small">${dur(x.t)}–${dur((x.t || 0) + (x.duration || 0))}</span><span class="faint small">${x.local ? 'this PC' : 'cloud'} · ${fmt(x.size)}</span></div>`).join('')}</div>
+      <p class="small muted" style="margin:4px 0 8px">This was a long recording and the disk got low, so finished parts went to the cloud (encrypted) while it kept recording. Each part has its own SHA-256 in the proof.</p>` : '';
+  if (f.stream?.url && f.stream.key === (parts ? 'p' + (f.part ?? 0) : 'all')) return partList + `<video class="ses-video" controls autoplay src="${f.stream.url}" data-next-part="${parts ? 1 : 0}"></video><div class="small muted">${ic('cloud')} Playing from ${esc(f.stream.remote)} · decrypted in memory only</div>`;
+  if (!inCloud) return partList + `<video class="ses-video" controls preload="metadata" src="${src}" data-next-part="${parts ? 1 : 0}" ${f.autoplay ? 'autoplay' : ''}></video>`;
+  const item = parts ? cur : s; const size = +(parts ? cur.size : (s.offloaded.size || s.size)) || 0;
+  const where = parts ? 'the cloud' : s.offloaded.remote;
+  const big = BIG(parts ? cur : s);
+  const thumb = s.thumb ? `<img src="${media(s.thumb)}" alt="">` : '';
+  const loading = f.streamJob ? `<div style="margin-top:8px">${jb(f.streamJob)}</div>` : '';
+  return partList + `<div class="ses-remote">${thumb}<div>${ic('cloud')} ${parts ? `Part ${cur.n} is` : 'Moved'} in <b>${esc(where)}</b> (encrypted)${s.offloaded && !parts ? ` since ${esc(new Date(s.offloaded.at).toLocaleDateString())}` : ''} · ${fmt(size)}.
+    <div class="btns" style="margin-top:8px">
+      ${big ? `<button class="btn primary" data-act="sesStream" ${f.streamJob ? 'disabled' : ''}>${ic('play')}Play from the cloud</button>` : ''}
+      ${parts && !cur.last ? '' : `<button class="btn ${big ? 'ghost' : 'primary'}" data-act="sesBringBack">${ic('download')}Download to this PC</button>`}
+    </div>
+    <div class="small muted">${big ? 'About 20 s is loaded into memory first, then it plays while the rest streams in. Nothing decrypted is saved to disk.' : 'Small enough to just bring back. Its SHA-256 is checked before it\'s put back.'}</div>${loading}</div></div>`;
+}
 
 // which game: picked up mid-recording, played most, or filed somewhere else by dragging
 function gameNote(s, remote) {
@@ -479,10 +571,7 @@ VIEWS.session = {
         ${remote ? `<button class="btn primary" data-act="sesDownload">${ic('download')}Download</button>` : `<button class="btn" data-act="sesSave">${ic('check')}Save</button>`}
       </div>
       ${remote ? `<div class="ses-remote">${peerThumbs[s.peer + ':' + s.id] ? `<img src="${peerThumbs[s.peer + ':' + s.id]}" alt="">` : ''}<div>${ic('drive')} Recorded on <b>${esc(s.pc)}</b>. <a class="link" data-act="sesDownload">Download it</a> to watch it here - its SHA-256 below proves the copy is the same video.</div></div>`
-        : s.offloaded ? `<div class="ses-remote">${s.thumb ? `<img src="${media(s.thumb)}" alt="">` : ''}<div>${ic('cloud')} Moved to <b>${esc(s.offloaded.remote)}</b> (encrypted) on ${esc(new Date(s.offloaded.at).toLocaleDateString())} to keep space free on this PC.
-            <div class="btns" style="margin-top:8px"><button class="btn primary" data-act="sesBringBack">${ic('download')}Bring it back · ${fmt(s.offloaded.size || s.size)}</button></div>
-            <div class="small muted">Its SHA-256 is checked against the one recorded before it's put back.</div></div></div>`
-        : `<video class="ses-video" controls preload="metadata" src="${media(s.file)}"></video>`}
+        : playerArea(s, f)}
       ${remote ? (s.description ? `<p style="white-space:pre-wrap">${esc(s.description)}</p>` : '') : `<textarea class="in sp-desc" data-m="desc" placeholder="Description - what happened, rules, anything a viewer should know">${esc(f.desc)}</textarea>`}
       ${remote ? '' : `<div class="btns">
         ${s.offloaded ? '' : `<button class="btn ghost" data-act="sesCopy">${ic('download')}Save a copy…</button>
@@ -503,6 +592,7 @@ VIEWS.session = {
         ${prop('file', 'File', `<span class="mono small">${esc(remote ? s.file : (s.file || '').split(/[\\/]/).pop())}</span> · ${fmt(s.size)} · ${esc(s.encoder || '')} ${esc(s.fps || '')} fps`)}
         ${rock ? prop('cloud', 'Backup', `<a class="link" data-act="entry" data-arg="${esc(rock.id)}">${esc((rock.locations || []).map(l => l.kind === 'remote' ? l.remote : l.kind === 'device' ? l.name + (l.state === 'stored' ? '' : ' (waiting)') : 'this PC').join(', '))}</a>`) : ''}
       </div>
+      ${sharesBlock(s, remote)}
       ${gameNote(s, remote)}
       ${breaksBlock(s)}
       ${pingBlock(s.ping)}
@@ -626,3 +716,13 @@ loadRec().catch(() => { });
 // the break's reason is saved as you type (so resuming with the hotkey keeps it)
 let breakNoteT = null;
 document.addEventListener('input', e => { if (e.target.id !== 'break-reason') return; clearTimeout(breakNoteT); const v = e.target.value; breakNoteT = setTimeout(() => call('recBreakNote', { reason: v }).catch(() => { }), 400); });
+
+// long recordings: when a part ends, the next one starts (from this PC, or loaded from the cloud)
+document.addEventListener('ended', e => {
+  const v = e.target; if (!(v instanceof HTMLVideoElement) || v.dataset.nextPart !== '1') return;
+  const t = tab(); if (t?.view !== 'session') return;
+  const s = S.sessions.find(x => x.id === t.arg); const parts = s && partsOf(s); if (!parts) return;
+  const i = (t.f.part ?? 0) + 1; if (i >= parts.length) return;
+  t.f.part = i; t.f.stream = null; t.f.autoplay = true; rerender();
+  if (!parts[i].local) ACT.sesStream();
+}, true);

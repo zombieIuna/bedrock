@@ -166,12 +166,26 @@ sealed partial class MainForm : Form {
         Sync.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
         Peers.Event = e => Post(new JsonObject { ["type"] = "sync", ["event"] = e });
         var diskTimer = new System.Windows.Forms.Timer { Interval = 3 * 60_000 }; diskTimer.Tick += (_, _) => OffloadCheck(); diskTimer.Start();
+        var shareTimer = new System.Windows.Forms.Timer { Interval = 10 * 60_000 }; shareTimer.Tick += (_, _) => Task.Run(() => { try { Shares.Sweep(); } catch { } }); shareTimer.Start();
+        Vault.Locked += CloudPlayer.CloseAll; // nothing decrypted stays in memory once locked
+        Recorder.CanUseCloud = () => (bool?)Recorder.Cfg["offload"] == true && Cloud.Remotes().OfType<JsonObject>().Any(r => (string)r["type"] != "alias");
+        Recorder.UploadPart = info => UploadPart(info);
         Recorder.Event = e => {
             Post(new JsonObject { ["type"] = "rec", ["event"] = e });
             if ((string)e["type"] == "recSaved" && Vault.Unlocked && Backup.On) { var sid = (string)e["session"]["id"]; Task.Run(() => { try { BackupSession(sid); } catch (Exception ex) { BeginInvoke(() => Toast.Show(this, "Backup didn't start", ex.Message, Toast.Kind.Warn)); } }); }
             if ((string)e["type"] == "recSaved") OffloadCheck();
             if ((string)e["type"] == "recSaved") { var ses = (JsonObject)e["session"]; var secs = (int)((double?)ses["duration"] ?? 0); Toast.Show(this, (string)ses["mode"] == "clip" ? "Clip saved" : (string)ses["mode"] == "prerecord" ? "Verified session saved" : "Recording saved", $"{ses["game"]?["name"] ?? "Desktop"} · {secs / 60}:{secs % 60:00}", Toast.Kind.Saved); }
             if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"], Toast.Kind.Warn);
+            if ((string)e["type"] == "recPart") {
+                var st = (string)e["state"];
+                if (st == "inCloud") Toast.Show(this, $"Part {e["n"]} is in {e["remote"]}", $"Freed {Fmt((long?)e["size"] ?? 0)} · still recording", Toast.Kind.Saved);
+                else if (st == "kept") Toast.Show(this, $"Part {e["n"]} stayed on this PC", (string)e["error"], Toast.Kind.Warn);
+            }
+            if ((string)e["type"] == "diskLow") Toast.Show(this, "Disk almost full", (bool?)e["cloud"] == true ? "Moving the recording so far to the cloud as it goes" : $"{Fmt((long?)e["free"] ?? 0)} free · connect a cloud, or the recording stops before the disk fills", Toast.Kind.Warn);
+            if ((string)e["type"] == "diskFull" && Recorder.Recording && Interlocked.Exchange(ref diskStop, 1) == 0) {
+                Task.Run(() => { try { var p = panel; StopRec(p == null ? null : new JsonObject { ["integrity"] = p.Integrity(), ["stoppedBy"] = "disk full" }, p); } catch (Exception ex) { Store.Log("disk stop: " + ex.Message); } finally { diskStop = 0; } });
+                BeginInvoke(() => Toast.Show(this, "Stopped: the disk is full", "The recording so far is saved", Toast.Kind.Warn));
+            }
             if ((string)e["type"] == "recGame") {
                 var how = (string)e["how"];
                 if (how == "joined") Toast.Show(this, "Recording " + (string)e["game"], "Picked up when you joined - saved under this game", Toast.Kind.Rec);
@@ -197,6 +211,36 @@ sealed partial class MainForm : Form {
         uiDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "ui"));
         if (!Directory.Exists(uiDir)) uiDir = Path.Combine(AppContext.BaseDirectory, "ui");
         core.SetVirtualHostNameToFolderMapping("bedrock.app", uiDir, CoreWebView2HostResourceAccessKind.Deny);
+        // recordings played straight from a cloud: answered here from memory (no local server, no port)
+        core.AddWebResourceRequestedFilter("https://stream.bedrock/*", CoreWebView2WebResourceContext.All);
+        core.WebResourceRequested += (_, e) => {
+            var uri = new Uri(e.Request.Uri); var rock = System.IO.Path.GetFileNameWithoutExtension(uri.AbsolutePath);
+#if DEBUG
+            Store.Log($"stream req {e.Request.Method} {(e.Request.Headers.Contains("Range") ? e.Request.Headers.GetHeader("Range") : "-")} known={CloudPlayer.Get(rock) != null}");
+#endif
+            var cp = CloudPlayer.Get(rock);
+            if (cp == null) { e.Response = env.CreateWebResourceResponse(null, 404, "Not Found", ""); return; }
+            long from = 0; long? to = null;
+            var rh = e.Request.Headers.Contains("Range") ? e.Request.Headers.GetHeader("Range") : null;
+            var m = rh == null ? null : System.Text.RegularExpressions.Regex.Match(rh, @"bytes=(\d+)-(\d*)");
+            if (m?.Success == true) { from = long.Parse(m.Groups[1].Value); if (m.Groups[2].Value.Length > 0) to = long.Parse(m.Groups[2].Value); }
+            var def = e.GetDeferral();
+            Task.Run(() => {
+                byte[] data = null; string err = null;
+                try { int max = (int)(to is long tt ? Math.Clamp(tt - from + 1, 1, 4L << 20) : 4L << 20); /* "bytes=N-" = as much as we like */ data = cp.Read(from, max); } catch (Exception ex) { err = ex.Message; }
+                BeginInvoke(() => {
+                    try {
+                        if (data == null) e.Response = env.CreateWebResourceResponse(null, 503, "Unavailable", "");
+                        else {
+                            var end = from + data.Length - 1;
+                            e.Response = env.CreateWebResourceResponse(new MemoryStream(data), 206, "Partial Content",
+                                $"Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {data.Length}\r\nContent-Range: bytes {from}-{end}/{cp.Size}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://bedrock.app\r\nAccess-Control-Expose-Headers: Content-Range");
+                        }
+                    } finally { def.Complete(); }
+                    if (err != null) Store.Log("stream: " + err);
+                });
+            });
+        };
         core.WebMessageReceived += OnMessage;
         core.NewWindowRequested += (_, e) => { e.Handled = true; Open(e.Uri); };
         core.NavigationStarting += (_, e) => { if (!e.Uri.StartsWith("https://bedrock.app/")) { e.Cancel = true; Open(e.Uri); } };
@@ -436,6 +480,7 @@ sealed partial class MainForm : Form {
     public static void AfterUnlock() {
         Store.Load();
         Sessions.Flush();
+        Task.Run(() => { try { Shares.Sweep(); } catch { } });
         Task.Run(() => { try { var n = Sessions.Tidy(); if (n > 0) Store.Log($"recordings: moved {n} into the Games folder"); } catch { } });
         Peers.Start();
         Cloud.EnsureEncrypted();
@@ -540,6 +585,12 @@ sealed partial class MainForm : Form {
             case "recClip": return Recorder.SaveClip((double?)m["minutes"] ?? (double?)Recorder.Cfg["bufferMin"] ?? 5, Recorder.GuessGame(), AutoMeta());
             case "sessions": return Sessions.All();
             case "sessionUpdate": Sessions.Update((string)m["id"], (JsonObject)m["fields"]); return Sessions.All();
+            case "streamOpen": return StartJob("Getting the video ready", j => StreamOpen(j, (string)m["id"], (int?)m["part"] ?? -1));
+            case "streamClose": CloudPlayer.Get((string)m["rock"])?.Dispose(); return true;
+            case "diskFree": return Store.FreeOn((string)m["path"] ?? (string)Recorder.Cfg["dir"]);
+            case "shareCreate": return StartJob("Sharing", j => ShareSession(j, (string)m["id"], (string)m["remote"], (int?)m["days"] ?? 7, (bool?)m["proof"] ?? true));
+            case "shares": return Shares.List();
+            case "shareStop": return Shares.Stop((string)m["id"]);
             case "sessionOffload": return StartJob("Moving to the cloud", j => { var n = Offload((string)m["id"]).GetAwaiter().GetResult(); return n; });
             case "sessionBringBack": return StartJob("Bringing back a recording", j => BringBack(j, (string)m["id"]));
             case "offloadNow": OffloadCheck(); return true;
@@ -798,13 +849,23 @@ sealed partial class MainForm : Form {
     // moved to a cloud: encrypted into a .rock (or the backup they already have is used), the cloud copy's size
     // checked, and only then is the video deleted here. The picture, info and proof stay, so it's still in the
     // list; opening it brings the video back and checks its SHA-256 against the one recorded.
-    int offloadBusy; DateTime offloadWarned;
+    int offloadBusy, diskStop; DateTime offloadWarned;
+    /// one finished part of a long recording -> cloud (encrypted, size checked there); runs in the recorder's thread
+    (string rock, string remote) UploadPart(JsonObject info) {
+        var (req, _) = Backup.Request(info, cloudOnly: true);
+        var r = (JsonObject)RunJob("Moving part of the recording to the cloud", j => Encrypt(j, req)).GetAwaiter().GetResult();
+        var rock = (string)r["id"];
+        var loc = CloudCopy(rock) ?? throw new BedrockError("The upload didn't finish.");
+        var have = Cloud.SizeOf((string)loc["remote"], (string)loc["path"]); long want = (long?)Store.Entry(rock)?["rockSize"] ?? -1;
+        if (have == null || (want > 0 && have != want)) throw new BedrockError($"The copy in {loc["remote"]} doesn't look complete.");
+        return (rock, (string)loc["remote"]);
+    }
     void OffloadCheck() {
         if (!Vault.Unlocked || (bool?)Recorder.Cfg["offload"] != true) return;
         if (Interlocked.Exchange(ref offloadBusy, 1) == 1) return;
         Task.Run(() => {
             try {
-                var dir = (string)Recorder.Cfg["dir"]; long min = (long)(((double?)Recorder.Cfg["offloadGb"] ?? 10) * (1L << 30));
+                var dir = (string)Recorder.Cfg["dir"]; long min = Recorder.KeepFree;
                 if (Store.FreeOn(dir) >= min) return;
                 if (!Cloud.Remotes().OfType<JsonObject>().Any(r => (string)r["type"] != "alias")) {
                     if (DateTime.Now - offloadWarned > TimeSpan.FromHours(6)) { offloadWarned = DateTime.Now; BeginInvoke(() => Toast.Show(this, "Disk almost full", $"{Fmt(Store.FreeOn(dir))} free · connect a cloud so old recordings can move there", Toast.Kind.Warn)); }
@@ -861,6 +922,8 @@ sealed partial class MainForm : Form {
         var off = s["offloaded"] as JsonObject ?? throw new BedrockError("It's already on this PC.");
         var loc = CloudCopy((string)off["rock"]) ?? throw new BedrockError("Its cloud isn't connected any more - reconnect it in Clouds.");
         var file = (string)s["file"]; var dir = Path.GetDirectoryName(file); Directory.CreateDirectory(dir);
+        long need = (long?)off["size"] ?? 0;
+        if (Store.FreeOn(dir) < need + (2L << 30)) throw new BedrockError($"Not enough room: it's {Fmt(need)} and {Path.GetPathRoot(dir)} has {Fmt(Store.FreeOn(dir))} free (2 GB is kept spare). Play it from the cloud instead, or free some space.");
         var r = (JsonObject)Decrypt(j, new JsonObject { ["from"] = new JsonObject { ["remote"] = (string)loc["remote"], ["path"] = (string)loc["path"] }, ["expect"] = (string)off["rock"], ["password"] = "", ["dest"] = dir }, true);
         var outPath = (string)r["out"];
         Progress(j, "Checking the video", 0, 0, true);
@@ -870,6 +933,97 @@ sealed partial class MainForm : Form {
         Sessions.SetOffloaded(id, null);
         Post(new JsonObject { ["type"] = "rec", ["event"] = new JsonObject { ["type"] = "offloaded", ["id"] = id } });
         return new JsonObject { ["file"] = file };
+    }
+
+    /// unlock one of Bedrock's own recording backups (its password is the automatic backup key)
+    static Rock.Unlocked UnlockRock(RockPeek peek, string rockId) {
+        Recipe chain = null;
+        if (peek.Detached || (bool?)peek.Public["needChain"] == true) {
+            var c = Store.Chains().Where(x => peek.Detached ? x.Detached : x.Pepper != null).ToList();
+            chain = c.Count == 1 ? c[0] : throw new BedrockError("This backup needs its .chain - pick it in Keys first.");
+        }
+        var pw = Backup.KeyFor(rockId) ?? throw new BedrockError("This backup's password isn't on this PC.");
+        return Rock.Unlock(peek, chain, Keys(new JsonObject { ["password"] = pw }));
+    }
+    /// where a recording (or one part of it) lives in a cloud: rock id, cloud, path, size, length
+    (string rock, string remote, string path, long size, double dur) CloudSource(JsonObject s, int part) {
+        string rock; long size; double dur;
+        if (part >= 0) {
+            var seg = (s["segments"] as JsonArray)?[part] as JsonObject ?? throw new BedrockError("That part doesn't exist.");
+            rock = (string)seg["rock"]; size = (long?)seg["size"] ?? 0; dur = (double?)seg["duration"] ?? 0;
+        } else {
+            var off = s["offloaded"] as JsonObject ?? throw new BedrockError("It's on this PC - no need to stream it.");
+            rock = (string)off["rock"]; size = (long?)off["size"] ?? (long?)s["size"] ?? 0; dur = (double?)s["lastPartDuration"] ?? (double?)s["duration"] ?? 0;
+        }
+        var loc = CloudCopy(rock) ?? throw new BedrockError("Its cloud isn't connected any more - reconnect it in Clouds.");
+        return (rock, (string)loc["remote"], (string)loc["path"], size, dur);
+    }
+    JsonNode StreamOpen(Job j, string id, int part) {
+        var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
+        var (rock, remote, path, size, dur) = CloudSource(s, part);
+        double rate = dur > 1 ? size / dur : 12e6;
+        long pre = (long)Math.Clamp(rate * 20, 24L << 20, 128L << 20); // about 20 s of video in memory before it plays
+        Progress(j, "Unlocking", 0, 0, true);
+        var cp = CloudPlayer.Open(rock, remote, path, p => UnlockRock(p, rock), pre, rate, (d, t) => Progress(j, "Loading into memory", d, t), j.Cts.Token);
+        return new JsonObject { ["url"] = $"https://stream.bedrock/{rock}.mp4", ["size"] = cp.Size, ["remote"] = remote };
+    }
+
+    /// a copy of the recording in a cloud behind a link that ends after `days`
+    JsonNode ShareSession(Job j, string id, string remote, int days, bool proof) {
+        var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
+        if (days is < 1 or > 366) throw new BedrockError("Pick how long the link lasts.");
+        if (!Cloud.Remotes().OfType<JsonObject>().Any(r => (string)r["name"] == remote)) throw new BedrockError("Pick a cloud.");
+        var when = DateTime.TryParse((string)s["started"] ?? (string)s["created"], out var t0) ? t0 : DateTime.Now;
+        var baseName = Safe($"{s["game"]?["name"] ?? "Recording"} {when:yyyy-MM-dd HH-mm}{((string)s["title"] is { Length: > 0 } ti ? " - " + ti : "")}");
+        // what to send: earlier parts from the cloud (decrypted on the way), the rest from this PC
+        var items = new List<(string name, string local, int part, long size)>();
+        var segs = (s["segments"] as JsonArray)?.OfType<JsonObject>().ToList() ?? new();
+        int nParts = segs.Count + 1;
+        for (int i = 0; i < segs.Count; i++) items.Add(($"{baseName} - part {i + 1}.mp4", segs[i]["rock"] == null ? (string)segs[i]["file"] : null, i, (long?)segs[i]["size"] ?? 0));
+        var name = nParts > 1 ? $"{baseName} - part {nParts}.mp4" : baseName + ".mp4";
+        items.Add((name, s["offloaded"] == null ? (string)s["file"] : null, -1, (long?)s["size"] ?? 0));
+        long total = items.Sum(x => x.size);
+        if (Backup.CloudFree(remote) is long free && free < total + (100L << 20)) throw new BedrockError($"{remote} has {Fmt(free)} free - the video needs {Fmt(total)}.");
+        var folder = "Bedrock-share/" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        long done = 0;
+        try {
+            foreach (var it in items) {
+                j.Cts.Token.ThrowIfCancellationRequested();
+                var up = new Cloud.Upload(remote, folder + "/" + it.name);
+                try {
+                    var prog = new Action<long, long>((d, _) => Progress(j, "Uploading " + it.name, done + d, total));
+                    if (it.local != null) {
+                        using var f = new FileStream(it.local, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, FileOptions.SequentialScan);
+                        var buf = new byte[1 << 20]; int n; long sent = 0;
+                        while ((n = f.Read(buf)) > 0) { j.Cts.Token.ThrowIfCancellationRequested(); up.In.Write(buf, 0, n); sent += n; prog(sent, 0); }
+                    } else {
+                        var (rock, rr, rp, _, _) = CloudSource(s, it.part);
+                        var (cat, src) = Cloud.Cat(rr, rp);
+                        try {
+                            var hs = new BufferedStream(src, 1 << 20);
+                            var peek = Rock.Peek(hs); var u = UnlockRock(peek, rock);
+                            Rock.Decrypt(hs, u, up.In, (d, _) => prog(d, 0), j.Cts.Token);
+                        } finally { try { if (!cat.HasExited) cat.Kill(true); } catch { } }
+                    }
+                    up.Finish();
+                } catch { up.Abort(); throw; }
+                done += it.size;
+            }
+            if (proof) {
+                var tmp = Path.Combine(Store.TempDir, "share-" + Guid.NewGuid().ToString("n")[..8] + ".json");
+                try { File.WriteAllText(tmp, Recorder.ShareInfo(s)); Cloud.Put(tmp, remote, folder + "/" + baseName + ".bedrock.json"); } finally { try { File.Delete(tmp); } catch { } }
+            }
+            Progress(j, "Making the link", 0, 0, true);
+            var target = items.Count == 1 && !proof ? folder + "/" + items[0].name : folder;
+            var (url, own) = Cloud.Link(remote, target, $"{days}d");
+            var share = new JsonObject {
+                ["id"] = Guid.NewGuid().ToString("n")[..10], ["session"] = id, ["remote"] = remote, ["path"] = folder, ["url"] = url,
+                ["created"] = DateTime.Now.ToString("o"), ["expires"] = DateTime.Now.AddDays(days).ToString("o"), ["days"] = days,
+                ["linkExpires"] = own, ["name"] = baseName, ["proof"] = proof, ["size"] = total,
+            };
+            Shares.Add(share);
+            return share;
+        } catch { try { Cloud.Purge(remote, folder); } catch { } throw; }
     }
 
     JsonObject BackupSession(string id) {

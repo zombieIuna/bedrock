@@ -34,7 +34,7 @@ public static class Backup {
 
     // ---------- where to put it ----------
     static readonly Dictionary<string, (long? free, DateTime at)> cloudFree = new();
-    static long? CloudFree(string remote) {
+    public static long? CloudFree(string remote) {
         lock (cloudFree) if (cloudFree.TryGetValue(remote, out var v) && DateTime.Now - v.at < TimeSpan.FromMinutes(30)) return v.free;
         long? free = null;
         try { var a = Cloud.About(remote); free = (long?)a["free"] ?? ((long?)a["total"] is long t && (long?)a["used"] is long u ? t - u : null); } catch { }

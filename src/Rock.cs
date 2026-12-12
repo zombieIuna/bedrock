@@ -471,6 +471,27 @@ public static class Rock {
         } finally { CryptographicOperations.ZeroMemory(master); }
     }
 
+    // ---- random access (playing a .rock straight from a cloud) ----
+    /// where the body starts in the file
+    public static long BodyOffset(RockPeek p) => p.RawHead.Length + 32;
+    public static long ChunkCount(Unlocked u) => Math.Max(1, (u.Padded + u.Chunk - 1) / u.Chunk);
+    /// bytes of chunk idx in the file (ciphertext + its 32-byte tag)
+    public static int StoredLen(Unlocked u, long idx) => (int)Math.Min(u.Chunk, u.Padded - idx * u.Chunk) + 32;
+    public static long StoredPos(RockPeek p, Unlocked u, long idx) => BodyOffset(p) + idx * (long)(u.Chunk + 32);
+    /// one chunk on its own: checked against its tag (index and "last" flag included, so chunks can't be swapped
+    /// or cut off), then decrypted. Returns the plain bytes, padding dropped.
+    public static byte[] OpenChunk(Unlocked u, long idx, ReadOnlySpan<byte> stored) {
+        int len = stored.Length - 32;
+        if (len < 0 || len != StoredLen(u, idx) - 32) throw new BedrockError("A piece of the file is the wrong size.");
+        var buf = stored[..len].ToArray();
+        Span<byte> t = stackalloc byte[32];
+        Tag(u.MacKey, u.Mac, u.HdrTag, (ulong)idx, idx == ChunkCount(u) - 1, buf, t);
+        if (!CryptographicOperations.FixedTimeEquals(t, stored.Slice(len, 32))) throw new BedrockError($"Piece {idx + 1} failed its check - the copy in the cloud is damaged or was changed.");
+        foreach (var l in u.Layers) l.Xor(buf, (ulong)idx);
+        long plainEnd = Math.Min(u.Size, (idx + 1) * (long)u.Chunk) - idx * (long)u.Chunk;
+        return plainEnd >= len ? buf : buf[..(int)Math.Max(0, plainEnd)];
+    }
+
     /// Streams the body: every chunk is checked before any of its bytes are written. Padding is dropped.
     public static void Decrypt(Stream s, Unlocked u, Stream output, Action<long, long> progress = null, CancellationToken ct = default) {
         long padded = u.Padded, size = u.Size; int chunk = u.Chunk;

@@ -24,6 +24,15 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
 - **Keeps the disk free**: under 10 GB free (adjustable), the oldest recordings are encrypted into the cloud
   with the most room, the copy there is checked, and only then deleted here. They stay listed; opening one
   brings it back and checks its SHA-256.
+- **Plays from the cloud**: big moved recordings (1 GB+ or 15 min+) stream straight from the cloud - each
+  1 MiB piece of the .rock is fetched by byte range, checked and decrypted in memory (about 20 s is loaded
+  first), served to the player through WebView2's request hook (no local server, no port). Smaller ones are
+  downloaded back after a warning; a download that wouldn't fit isn't offered.
+- **Long recordings**: if the disk gets low mid-recording, the part so far is closed (no frame lost), encrypted
+  to the cloud and deleted here while recording carries on; parts play one after another. No cloud and almost
+  full: the recording is stopped and saved before Windows runs out of space.
+- **Share links**: a copy in your cloud behind a link for a day, week, month or year (optionally with the proof
+  file). Where the cloud supports it the link itself expires; Bedrock also deletes the copy when time is up.
 - **Instant hotkeys**: start/stop answer immediately; recording begins without waiting for the first piece,
   and saving happens in the background.
 - **Pause** (**Ctrl+F9**): breaks are cut out of the video (joined with continuous timestamps, a chapter at
