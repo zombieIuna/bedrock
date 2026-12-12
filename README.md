@@ -28,9 +28,13 @@ hash, and keep your notes in the same encrypted vault, on your PC and on your iP
   1 MiB piece of the .rock is fetched by byte range, checked and decrypted in memory (about 20 s is loaded
   first), served to the player through WebView2's request hook (no local server, no port). Smaller ones are
   downloaded back after a warning; a download that wouldn't fit isn't offered.
-- **Long recordings**: if the disk gets low mid-recording, the part so far is closed (no frame lost), encrypted
-  to the cloud and deleted here while recording carries on; parts play one after another. No cloud and almost
-  full: the recording is stopped and saved before Windows runs out of space.
+- **Long recordings**: parts go to the cloud while recording - the first while there's still room, then at most
+  2 GB each - encrypted, checked and deleted here; parts play one after another. Nothing Bedrock does while
+  saving or syncing takes the disk below 3 GB (short of room, pieces are joined in place instead of copied).
+  Stopping saves at once; uploads finish in the background (waiting for unlock if Bedrock is locked) and are
+  retried if Bedrock was closed. No cloud and almost full: the recording is stopped and saved first.
+- **Parts and games**: right-click a part to delete just that part; deleting a recording says exactly which parts
+  and sizes go. Right-click a game or recording to edit its name / title and description.
 - **Share links**: a copy in your cloud behind a link for a day, week, month or year (optionally with the proof
   file). Where the cloud supports it the link itself expires; Bedrock also deletes the copy when time is up.
 - **Instant hotkeys**: start/stop answer immediately; recording begins without waiting for the first piece,

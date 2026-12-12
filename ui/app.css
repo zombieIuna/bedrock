@@ -652,3 +652,4 @@ div.sp-title { height: auto; }
 .part { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px; border-radius: 8px; background: var(--page-2); cursor: pointer; min-width: 130px; }
 .part:hover { background: var(--bg-3); }
 .part.on { outline: 1px solid var(--accent); background: var(--accent-soft); }
+.gf-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

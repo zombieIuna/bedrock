@@ -83,6 +83,8 @@ abstract class GlassWindow : Form {
         Accent = Color.FromArgb(196, 186, 230), AccentDeep = Color.FromArgb(124, 77, 255), Rec = Color.FromArgb(255, 72, 92),
         Ok = Color.FromArgb(52, 211, 153), Warn = Color.FromArgb(251, 191, 36);
     protected static Image Logo = LoadLogo();
+    /// a copy in memory, so the file isn't held open (Bedrock refreshes these icons)
+    internal static Image LoadFree(string f) { using var ms = new MemoryStream(File.ReadAllBytes(f)); using var i = Image.FromStream(ms); return new Bitmap(i); }
     static Image LoadLogo() { try { return Image.FromFile(Path.Combine(AppContext.BaseDirectory, "pickaxe-64.png")); } catch { return null; } }
 
     protected GlassWindow() {
@@ -236,14 +238,14 @@ sealed class VerifiedPanel : GlassWindow {
     public void GameChanged() {
         var g = session["game"] as JsonObject;
         gameExe = (string)g?["platform"] == "Roblox" ? "RobloxPlayerBeta.exe" : (string)g?["exe"] ?? gameExe;
-        try { var ic = (string)g?["icon"]; var old = gameIcon; gameIcon = ic != null && File.Exists(ic) ? Image.FromFile(ic) : null; old?.Dispose(); } catch { }
+        try { var ic = (string)g?["icon"]; var old = gameIcon; gameIcon = ic != null && File.Exists(ic) ? GlassWindow.LoadFree(ic) : null; old?.Dispose(); } catch { }
         if (Visible) Render();
     }
     public VerifiedPanel(JsonObject session, string gameExe, int autoShrink = 20) {
         this.session = session; this.gameExe = gameExe; this.autoShrink = autoShrink; Opacity255 = 236;
         fTitle = F(15, FontStyle.Bold); fSub = F(12); fCaps = F(11, FontStyle.Bold); fName = F(16, FontStyle.Bold); fBody = F(13);
         fSmall = F(12); fClock = Mono(26); fMonoS = Mono(11, FontStyle.Regular); fBadge = Mono(13);
-        try { var ic = (string)session["game"]?["icon"]; if (ic != null && File.Exists(ic)) gameIcon = Image.FromFile(ic); } catch { }
+        try { var ic = (string)session["game"]?["icon"]; if (ic != null && File.Exists(ic)) gameIcon = GlassWindow.LoadFree(ic); } catch { }
         known = Procs.Now();
         snapshot = known.Values.DistinctBy(x => x.Name.ToLowerInvariant()).OrderBy(x => x.Microsoft).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
         SnapshotSha = Recorder.Sha(string.Join("\n", snapshot.Select(x => $"{x.Name}|{x.Publisher}|{x.Signed}")));

@@ -178,7 +178,7 @@ sealed partial class MainForm : Form {
             if ((string)e["type"] == "recError") Toast.Show(this, "Recording stopped", (string)e["error"], Toast.Kind.Warn);
             if ((string)e["type"] == "recPart") {
                 var st = (string)e["state"];
-                if (st == "inCloud") Toast.Show(this, $"Part {e["n"]} is in {e["remote"]}", $"Freed {Fmt((long?)e["size"] ?? 0)} · still recording", Toast.Kind.Saved);
+                if (st == "inCloud") Toast.Show(this, $"Part {e["n"]} is in {e["remote"]}", $"Freed {Fmt((long?)e["size"] ?? 0)} · {((bool?)e["saved"] == true ? "the recording is complete" : "still recording")}", Toast.Kind.Saved);
                 else if (st == "kept") Toast.Show(this, $"Part {e["n"]} stayed on this PC", (string)e["error"], Toast.Kind.Warn);
             }
             if ((string)e["type"] == "diskLow") Toast.Show(this, "Disk almost full", (bool?)e["cloud"] == true ? "Moving the recording so far to the cloud as it goes" : $"{Fmt((long?)e["free"] ?? 0)} free · connect a cloud, or the recording stops before the disk fills", Toast.Kind.Warn);
@@ -600,6 +600,8 @@ sealed partial class MainForm : Form {
             case "recResume": Recorder.Resume(); BeginInvoke(UpdateTray); return Recorder.State();
             case "recBreakNote": Recorder.BreakReason((string)m["reason"]); return Recorder.State();
             case "accountName": Recorder.NameAccount((string)m["key"], (string)m["name"], true); return Command("recState", new JsonObject());
+            case "gameMeta": Recorder.GameMeta((string)m["game"], (string)m["name"], (string)m["description"]); return Command("recState", new JsonObject());
+            case "sessionPartDelete": { var (rock, all) = Sessions.DeletePart((string)m["id"], (int)m["n"]); return new JsonObject { ["sessions"] = Sessions.All(), ["rock"] = rock, ["all"] = all }; }
             case "sessionCopy": return StartJob("Saving a copy", j => {
                 var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == (string)m["id"]) ?? throw new BedrockError("Recording not found.");
                 var to = (string)m["to"]; CopyWithProgress(j, (string)s["file"], to); return new JsonObject { ["path"] = to };
@@ -867,6 +869,21 @@ sealed partial class MainForm : Form {
             try {
                 var dir = (string)Recorder.Cfg["dir"]; long min = Recorder.KeepFree;
                 if (Store.FreeOn(dir) >= min) return;
+                // parts of long recordings that didn't make it to the cloud (upload failed, or Bedrock was closed)
+                foreach (var (id, n, file) in Sessions.PartsHere()) {
+                    if (Store.FreeOn(dir) >= min) break;
+                    if (Recorder.Sending(file)) continue;
+                    try {
+                        var s = Sessions.Get(id); var seg = (s?["segments"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(x => (int?)x["n"] == n); if (seg == null) continue;
+                        var info = (JsonObject)s.DeepClone(); info.Remove("segments"); info.Remove("offloaded");
+                        info["file"] = file; info["sha256"] = (string)seg["sha256"]; info["id"] = id + "-p" + n; info["title"] = $"{(string)s["title"] ?? "Recording"} - part {n}";
+                        var (rock, remote) = UploadPart(info);
+                        Sessions.PartMoved(id, n, rock, remote); try { File.Delete(file); } catch { }
+                        var size = (long?)seg["size"] ?? 0; var nn = n; var rr = remote;
+                        BeginInvoke(() => Toast.Show(this, $"Part {nn} is in {rr}", $"Freed {Fmt(size)}", Toast.Kind.Saved));
+                        Post(new JsonObject { ["type"] = "rec", ["event"] = new JsonObject { ["type"] = "offloaded", ["id"] = id } });
+                    } catch (Exception e) { Store.Log("part to cloud (retry): " + e.Message); break; }
+                }
                 if (!Cloud.Remotes().OfType<JsonObject>().Any(r => (string)r["type"] != "alias")) {
                     if (DateTime.Now - offloadWarned > TimeSpan.FromHours(6)) { offloadWarned = DateTime.Now; BeginInvoke(() => Toast.Show(this, "Disk almost full", $"{Fmt(Store.FreeOn(dir))} free · connect a cloud so old recordings can move there", Toast.Kind.Warn)); }
                     return;

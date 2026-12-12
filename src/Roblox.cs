@@ -112,9 +112,11 @@ public static class Roblox {
         return g;
     }
 
+    static readonly Dictionary<long, DateTime> gameFailed = new();
     public static JsonObject GameInfo(long universe, long? place) {
         var games = (JsonObject)Cache["games"];
         if (games[universe.ToString()] is JsonObject hit && File.Exists((string)hit["icon"] ?? "")) { var c = (JsonObject)hit.DeepClone(); if (place != null) c["placeId"] = place; return c; }
+        lock (gameFailed) if (gameFailed.TryGetValue(universe, out var when) && DateTime.Now - when < TimeSpan.FromMinutes(5)) return null; // don't ask Roblox again every few seconds
         try {
             var d = http.GetFromJsonAsync<JsonObject>($"https://games.roblox.com/v1/games?universeIds={universe}").GetAwaiter().GetResult()?["data"]?[0];
             if (d == null) return null;
@@ -128,13 +130,14 @@ public static class Roblox {
             if (url != null) {
                 Directory.CreateDirectory(ThumbDir);
                 var file = Path.Combine(ThumbDir, $"roblox-{universe}.png");
-                File.WriteAllBytes(file, http.GetByteArrayAsync(url).GetAwaiter().GetResult());
+                try { Store.AtomicWrite(file, http.GetByteArrayAsync(url).GetAwaiter().GetResult()); }
+                catch (IOException) when (File.Exists(file)) { } // in use: the one we have will do
                 o["icon"] = file; o["iconUrl"] = url;
             }
             games[universe.ToString()] = o.DeepClone(); Store.SaveSettings();
             if (place != null) o["placeId"] = place;
             return o;
-        } catch (Exception e) { Store.Log("roblox api: " + e.Message); return null; }
+        } catch (Exception e) { lock (gameFailed) gameFailed[universe] = DateTime.Now; Store.Log("roblox api: " + e.Message); return null; }
     }
 
     public static string UserName(long id) {

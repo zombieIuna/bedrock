@@ -35,11 +35,21 @@ public static class Recorder {
         public DateTime? StopAt; // stopped: only pieces from before this go in
         public Dictionary<string, (JsonObject Game, double Sec)> Seen = new(); public JsonArray GameLog = new();
         // long recordings with the disk running low: finished parts go to a cloud while recording goes on
-        public bool RollWanted, LowWarned; public List<Seg> Segs = new(); public int Uploading;
+        public bool RollWanted, LowWarned; public List<Seg> Segs = new(); public int Uploading; public bool Saved;
     }
     /// a pause: when, why (your words), and what happened meanwhile - keyboard/mouse activity (only whether there
     /// was any, and whether the game was in front - never which keys) and Roblox server changes
     sealed class Seg { public int N; public List<string> Parts; public double StartT, Dur; public string File, Sha, Rock, Remote; public long Size; public bool Failed; }
+    /// a part is kept to this size once parts are going to the cloud, so each one needs little room on its way out
+    const long PartCap = 2L << 30;
+    /// nothing Bedrock does after recording (joining, tidying up a file) may take the disk below this
+    const long Floor = 3L << 30;
+    static bool RoomFor(string path, long bytes) => Store.FreeOn(path) > bytes + bytes / 20 + Floor;
+    static readonly HashSet<string> sending = new(StringComparer.OrdinalIgnoreCase);
+    /// what the background work on long recordings is doing right now (shown next to "saving")
+    public static volatile string PartStep;
+    /// is this part file on its way to a cloud right now (so nothing else starts on it)
+    public static bool Sending(string file) { lock (sending) return sending.Contains(file); }
     /// set by the app: send one finished part of a recording to a cloud (encrypted, checked); returns where it went
     public static Func<JsonObject, (string rock, string remote)> UploadPart;
     /// set by the app: is moving to a cloud on, and is there a cloud to move to?
@@ -388,18 +398,26 @@ public static class Recorder {
         if (r.Breaks.Count > 0) r.Session["breaks"] = BreakInfo(r);
         DecideGame(r);
         if (r.Segs.Count > 0) {
-            for (int i = 0; i < 20 * 60 * 60 && r.Uploading > 0; i++) Thread.Sleep(50); // parts still on their way to the cloud
-            r.Session["segments"] = new JsonArray(r.Segs.Select(x => (JsonNode)new JsonObject {
-                ["n"] = x.N, ["t"] = Math.Round(x.StartT), ["duration"] = Math.Round(x.Dur, 1), ["size"] = x.Size, ["sha256"] = x.Sha,
-                ["rock"] = x.Rock, ["file"] = x.Rock == null ? x.File : null,
-            }).ToArray());
+            // a part still being made: wait for its file and hash (minutes at most); the upload itself carries on
+            // after the recording is saved and updates its entry when done, so stopping never waits for the internet
+            for (int i = 0; i < 30 * 60 * 20 && r.Segs.Any(x => x.Sha == null && !x.Failed); i++) Thread.Sleep(50);
+            lock (gate) {
+                r.Session["segments"] = new JsonArray(r.Segs.Select(x => (JsonNode)new JsonObject {
+                    ["n"] = x.N, ["t"] = Math.Round(x.StartT), ["duration"] = Math.Round(x.Dur, 1), ["size"] = x.Size, ["sha256"] = x.Sha,
+                    ["rock"] = x.Rock, ["remote"] = x.Remote, ["file"] = x.Rock == null ? (x.File ?? x.Parts.FirstOrDefault()) : null,
+                }).ToArray());
+            }
         }
         if (r.Header == null) { foreach (var f in r.Parts) try { File.Delete(f); } catch { } throw new BedrockError("Stopped before anything was recorded."); }
         var parts = r.Parts.Where(f => File.Exists(f) && new FileInfo(f).Length > r.Header.Length).ToList();
         if (parts.Count <= 1) { if (parts.Count == 1 && parts[0] != r.Path + ".part") File.Move(parts[0], r.Path + ".part", true); Rewrap(r.Path + ".part", r.Path); }
         else Join(r, parts);
         foreach (var f in r.Parts) try { if (File.Exists(f)) File.Delete(f); } catch { }
-        return Finish(r.Session, r.Path);
+        var done = Finish(r.Session, r.Path);
+        // from now on a part reaching the cloud updates the saved entry; one that got there while saving is caught up here
+        List<Seg> there; lock (gate) { r.Saved = true; there = r.Segs.Where(x => x.Rock != null).ToList(); }
+        foreach (var x in there) Sessions.PartMoved((string)done["id"], x.N, x.Rock, x.Remote);
+        return done;
     }
 
     /// the game in front right now: Roblox (from its log), Minecraft (window title), else the app's product name
@@ -422,7 +440,7 @@ public static class Recorder {
             return new JsonObject {
                 ["running"] = Running, ["recording"] = current != null, ["buffer"] = (bool?)Cfg["buffer"] ?? false,
                 ["mode"] = (string)current?.Session["mode"], ["since"] = current?.Started.ToString("o"),
-                ["paused"] = current?.Open?.From.ToString("o"), ["pauseReason"] = current?.Open?.Reason, ["breaks"] = current?.Breaks.Count ?? 0, ["saving"] = Saving,
+                ["paused"] = current?.Open?.From.ToString("o"), ["pauseReason"] = current?.Open?.Reason, ["breaks"] = current?.Breaks.Count ?? 0, ["saving"] = Saving, ["partStep"] = PartStep,
                 ["bufferSec"] = Math.Round(pieces.Sum(p => p.Dur)), ["bufferBytes"] = pieces.Sum(p => p.Size),
                 ["recBytes"] = current?.Out.Length ?? 0, ["encoder"] = encoderCache, ["ffmpeg"] = FfMpeg != null, ["error"] = LastError,
                 ["session"] = current?.Session.DeepClone(),
@@ -447,6 +465,7 @@ public static class Recorder {
     static void FinishSegment(Rec r, Seg seg) {
         try {
             var file = Path.Combine(Path.GetDirectoryName(r.Path), Path.GetFileNameWithoutExtension(r.Path) + $" part {seg.N}.mp4");
+            PartStep = $"getting part {seg.N} ready"; Event?.Invoke(new JsonObject { ["type"] = "recState" });
             ConcatTo(seg.Parts, r.Header, file);
             seg.File = file; seg.Size = new FileInfo(file).Length;
             using (var f = File.OpenRead(file)) seg.Sha = Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
@@ -454,17 +473,29 @@ public static class Recorder {
             var info = (JsonObject)r.Session.DeepClone();
             info["file"] = file; info["sha256"] = seg.Sha; info["title"] = $"{(string)r.Session["title"] ?? "Recording"} - part {seg.N}"; info["id"] = (string)r.Session["id"] + "-p" + seg.N;
             info["started"] = r.Started.AddSeconds(seg.StartT).ToString("o");
-            var (rock, remote) = UploadPart(info);
-            seg.Rock = rock; seg.Remote = remote;
+            // locked (it locks itself when idle): encrypting needs the vault, so the part waits here, safe on disk
+            if (!Vault.Unlocked) { PartStep = $"part {seg.N} waits for you to unlock Bedrock"; Event?.Invoke(new JsonObject { ["type"] = "recState" }); while (!Vault.Unlocked) Thread.Sleep(2000); }
+            lock (sending) sending.Add(file);
+            PartStep = $"sending part {seg.N} to the cloud"; Event?.Invoke(new JsonObject { ["type"] = "recState" });
+            (string rock, string remote) up;
+            try { up = UploadPart(info); } finally { lock (sending) sending.Remove(file); }
+            var (rock, remote) = up;
+            bool saved;
+            lock (gate) { seg.Rock = rock; seg.Remote = remote; saved = r.Saved; }
+            if (saved) Sessions.PartMoved((string)r.Session["id"], seg.N, rock, remote); // the recording was already saved: its entry is updated
             try { File.Delete(file); } catch { }
-            Event?.Invoke(new JsonObject { ["type"] = "recPart", ["n"] = seg.N, ["state"] = "inCloud", ["remote"] = remote, ["size"] = seg.Size });
+            Event?.Invoke(new JsonObject { ["type"] = "recPart", ["n"] = seg.N, ["state"] = "inCloud", ["remote"] = remote, ["size"] = seg.Size, ["saved"] = saved });
         } catch (Exception e) {
             seg.Failed = true; Store.Log("part to cloud: " + e.Message);
             Event?.Invoke(new JsonObject { ["type"] = "recPart", ["n"] = seg.N, ["state"] = "kept", ["error"] = e.Message });
-        } finally { lock (gate) r.Uploading--; }
+        } finally { lock (gate) r.Uploading--; PartStep = null; Event?.Invoke(new JsonObject { ["type"] = "recState" }); }
     }
-    /// pieces -> one MP4 (stream copy); the fallback is a byte copy + rewrap
+    /// pieces -> one MP4 (stream copy). That needs room for a second copy; without it (or if it fails) the pieces
+    /// are stitched together in place, which needs no extra space - the result is the same video, just without
+    /// the up-front index, so it still plays (seeking is a little slower)
     static void ConcatTo(List<string> parts, byte[] header, string outFile) {
+        long total = parts.Sum(f => new FileInfo(f).Length);
+        if (!RoomFor(outFile, total)) { Store.Log("part: low on space, stitching in place"); Stitch(parts, header.Length, outFile); return; }
         var list = outFile + ".join.txt";
         try {
             File.WriteAllText(list, string.Join("\n", parts.Select(f => "file '" + f.Replace("'", "'\\''") + "'")));
@@ -476,8 +507,13 @@ public static class Recorder {
         } catch (Exception e) { Store.Log("concat: " + e.Message); }
         finally { try { File.Delete(list); } catch { } }
         try { File.Delete(outFile); } catch { }
-        using (var o = new FileStream(outFile + ".part", FileMode.Create)) { o.Write(header); foreach (var f in parts) { using var i = File.OpenRead(f); i.Position = header.Length; i.CopyTo(o); } }
-        Rewrap(outFile + ".part", outFile);
+        Stitch(parts, header.Length, outFile);
+    }
+    /// the first piece file grows by the others (each deleted once copied), then takes the final name
+    static void Stitch(List<string> parts, int headerLen, string outFile) {
+        using (var o = new FileStream(parts[0], FileMode.Append, FileAccess.Write, FileShare.Read, 1 << 20))
+            foreach (var f in parts.Skip(1)) { using (var i = File.OpenRead(f)) { i.Position = headerLen; i.CopyTo(o); } o.Flush(); File.Delete(f); }
+        File.Move(parts[0], outFile, true);
     }
     /// every few seconds while recording: room on the disk. Low -> the part so far goes to a cloud; no cloud and
     /// almost full -> the recording is stopped and saved before Windows runs out of space
@@ -488,7 +524,11 @@ public static class Recorder {
         if (int.TryParse(Environment.GetEnvironmentVariable("BEDROCK_TEST_ROLL_SEC"), out var testSec) && r.Uploading == 0 && r.PartDur.Sum() >= testSec) { r.RollWanted = true; return; }
 #endif
         bool cloud = CanUseCloud?.Invoke() == true;
-        if (free < min && cloud && r.Uploading == 0 && partBytes > (256L << 20)) r.RollWanted = true;
+        // roll while there's still room to turn the part into a normal MP4 (it needs a second copy for a moment);
+        // once parts are going out, keep each one small so the disk never swings far
+        long need = partBytes + partBytes / 20 + (512L << 20);
+        bool going = r.Segs.Count > 0 && free < min + (4L << 30);
+        if (cloud && r.Uploading == 0 && partBytes > (256L << 20) && (free < min || free - need < min / 2 || (going && partBytes > PartCap))) r.RollWanted = true;
         if (free < (3L << 30) && !r.LowWarned) { r.LowWarned = true; Event?.Invoke(new JsonObject { ["type"] = "diskLow", ["free"] = free, ["cloud"] = cloud }); }
         if (free < (1200L << 20)) Event?.Invoke(new JsonObject { ["type"] = "diskFull", ["free"] = free });
     }
@@ -586,6 +626,7 @@ public static class Recorder {
     /// several stretches (with breaks between) -> one MP4 with continuous timestamps and a chapter at each break
     static void Join(Rec r, List<string> parts) {
         if (r.Segs.Count > 0) { ConcatTo(parts, r.Header, r.Path); return; } // chapters only for one-file recordings
+        if (!RoomFor(r.Path, parts.Sum(f => new FileInfo(f).Length))) { Store.Log("join: low on space, stitching in place"); Stitch(parts, r.Header.Length, r.Path); return; } // no chapters, but no second copy
         var dir = System.IO.Path.GetDirectoryName(r.Path); var tag = Guid.NewGuid().ToString("n")[..8];
         var list = System.IO.Path.Combine(dir, $".join-{tag}.txt"); var meta = System.IO.Path.Combine(dir, $".chapters-{tag}.txt");
         try {
@@ -616,7 +657,7 @@ public static class Recorder {
     /// no re-encode). Needs room for a second copy for a moment; without it the stitched file is kept as is.
     static void Rewrap(string part, string final) {
         long size = new FileInfo(part).Length;
-        if (Store.FreeOn(final) > size + size / 20 + (512L << 20)) {
+        if (RoomFor(final, size)) {
             try {
                 var p = Process.Start(new ProcessStartInfo(FfMpeg, $"-hide_banner -loglevel error -y -i \"{part}\" -map 0 -c copy -movflags +faststart \"{final}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true });
                 Contain(p);
@@ -673,6 +714,7 @@ public static class Recorder {
         } catch { }
         session["size"] = new FileInfo(path).Length;
         if (DateTime.TryParse((string)session["started"], out var t0) && DateTime.TryParse((string)session["ended"], out var t1)) {
+            try { // extras: a failure here must never stop the recording from being saved
             if (PingMeter.For(t0, t1) is JsonObject ping) {
                 // spike times as positions in the video (the graph itself stays on the clock, breaks included)
                 if (session["breaks"] != null) foreach (var k in (ping["spikes"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()) { var vt = VideoTime(session, t0, t0.AddSeconds((double?)k["t"] ?? 0)); if (vt != null) k["vt"] = vt; else k["inBreak"] = true; }
@@ -693,6 +735,7 @@ public static class Recorder {
                     }).ToArray()),
                 };
             }
+            } catch (Exception ex) { Store.Log("recording extras: " + ex.Message); }
         }
         using (var f = File.OpenRead(path)) session["sha256"] = Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
         // username: shown, hashed or left out - as chosen
@@ -716,7 +759,11 @@ public static class Recorder {
         return session;
     }
     /// metaSha256 covers the recorded facts; title/description/tags can be edited later without breaking it
-    static string Canon(JsonObject s) { var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock", "account", "filedUnder", "offloaded", "keepLocal" }) c.Remove(k); return c.ToJsonString(); }
+    static string Canon(JsonObject s) {
+        var c = Public(s); foreach (var k in new[] { "metaSha256", "thumb", "file", "title", "description", "tags", "markers", "rock", "account", "filedUnder", "offloaded", "keepLocal", "lastDeleted" }) c.Remove(k);
+        if (c["segments"] is JsonArray sg) foreach (var x in sg.OfType<JsonObject>()) { x.Remove("rock"); x.Remove("remote"); x.Remove("file"); x.Remove("deleted"); } // where a part lives can change; its hash can't
+        return c.ToJsonString();
+    }
     public static string AccountKey(string platform, string who) {
         var c = Cfg; var k = (string)c["accountKey"];
         if (k == null) { k = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)); c["accountKey"] = k; try { Store.SaveSettings(); } catch { } }
@@ -727,6 +774,13 @@ public static class Recorder {
         if (Cfg["accounts"] is not JsonObject a) { a = new JsonObject(); Cfg["accounts"] = a; }
         if (!byUser && (bool?)a[key]?["custom"] == true) return;
         if (string.IsNullOrWhiteSpace(name)) a.Remove(key); else a[key] = new JsonObject { ["name"] = name.Trim(), ["custom"] = byUser };
+        try { Store.SaveSettings(); } catch { }
+    }
+    public static void GameMeta(string game, string name, string description) {
+        if (Cfg["gameMeta"] is not JsonObject a) { a = new JsonObject(); Cfg["gameMeta"] = a; }
+        name = name?.Trim(); description = description?.Trim();
+        if (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(description)) a.Remove(game);
+        else a[game] = new JsonObject { ["name"] = string.IsNullOrEmpty(name) ? null : name, ["description"] = string.IsNullOrEmpty(description) ? null : description };
         try { Store.SaveSettings(); } catch { }
     }
     public static string UserHash(string user, string salt) => Sha(salt + ":" + user.Trim().ToLowerInvariant());
@@ -741,7 +795,7 @@ public static class Recorder {
         if (c["segments"] is JsonArray sg) foreach (var x in sg.OfType<JsonObject>()) if ((string)x["file"] is string sf) x["file"] = Path.GetFileName(sf);
         return c;
     }
-    public static void WriteInfo(JsonObject s) { var f = (string)s["file"]; var pub = Public(s); pub.Remove("account"); /* the file may be shared: don't link videos of one account */ if (File.Exists(f ?? "")) File.WriteAllText(Path.ChangeExtension(f, ".bedrock.json"), pub.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })); }
+    public static void WriteInfo(JsonObject s) { var f = (string)s["file"]; var pub = Public(s); pub.Remove("account"); /* the file may be shared: don't link videos of one account */ if (File.Exists(f ?? "") || File.Exists(Path.ChangeExtension(f ?? "x", ".bedrock.json"))) File.WriteAllText(Path.ChangeExtension(f, ".bedrock.json"), pub.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })); }
     public static string Sha(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
 }
 
@@ -750,7 +804,38 @@ public static class Sessions {
     static readonly string P = Path.Combine(Store.Dir, "sessions.bin");
     static List<JsonObject> list;
     static List<JsonObject> L => list ??= (Vault.ReadJson(P, "sessions") as JsonArray)?.OfType<JsonObject>().Select(x => (JsonObject)x.DeepClone()).ToList() ?? new();
-    public static JsonArray All() { lock (P) return new JsonArray(L.Where(s => s["offloaded"] != null || File.Exists((string)s["file"] ?? "")).Select(s => (JsonNode)s.DeepClone()).ToArray()); }
+    public static JsonArray All() { lock (P) return new JsonArray(L.Where(Present).Select(s => (JsonNode)s.DeepClone()).ToArray()); }
+    /// anything of it left: the last part here or in a cloud, or any earlier part
+    static bool Present(JsonObject s) =>
+        ((bool?)s["lastDeleted"] != true && (s["offloaded"] != null || File.Exists((string)s["file"] ?? "")))
+        || (s["segments"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().Any(x => (bool?)x["deleted"] != true && (x["rock"] != null || File.Exists((string)x["file"] ?? "")));
+    /// delete one part of a long recording; n = its number, 0 = the last part. Returns the id of its encrypted
+    /// cloud copy (if it was there) so that goes too. Deleting the only part left deletes the recording.
+    public static (string rock, bool all) DeletePart(string id, int n) {
+        lock (P) {
+            var s = L.FirstOrDefault(x => (string)x["id"] == id) ?? throw new BedrockError("Recording not found.");
+            var segs = s["segments"] as JsonArray ?? throw new BedrockError("This recording is one part - delete the recording instead.");
+            string rock = null;
+            if (n == 0) {
+                rock = (string)s["offloaded"]?["rock"];
+                var f = (string)s["file"]; if (f != null && File.Exists(f)) File.Delete(f);
+                s["lastDeleted"] = true; s.Remove("offloaded");
+            } else {
+                var seg = segs.OfType<JsonObject>().FirstOrDefault(x => (int?)x["n"] == n) ?? throw new BedrockError("That part isn't there.");
+                var f = (string)seg["file"];
+                if (f != null && Recorder.Sending(f)) throw new BedrockError("That part is being sent to the cloud right now - try again in a minute.");
+                rock = (string)seg["rock"];
+                if (f != null && File.Exists(f)) File.Delete(f);
+                seg["deleted"] = true; seg.Remove("rock"); seg.Remove("remote"); seg.Remove("file");
+            }
+            if (!Present(s)) {
+                foreach (var f in new[] { (string)s["thumb"], Path.ChangeExtension((string)s["file"] ?? "x", ".bedrock.json") }) try { if (f != null && File.Exists(f)) File.Delete(f); } catch { }
+                L.Remove(s); Save(); return (rock, true);
+            }
+            Save(); Recorder.WriteInfo(s);
+            return (rock, false);
+        }
+    }
     /// the video moved to a cloud (or came back): the list keeps it either way
     public static void SetOffloaded(string id, JsonObject off) {
         lock (P) { var s = L.FirstOrDefault(x => (string)x["id"] == id); if (s == null) return; if (off == null) s.Remove("offloaded"); else s["offloaded"] = off; Save(); }
@@ -776,6 +861,21 @@ public static class Sessions {
         }
     }
     public static void Unload() { list = null; }
+    /// a part of a long recording reached the cloud after the recording was saved
+    public static void PartMoved(string id, int n, string rock, string remote) {
+        lock (P) {
+            var s = L.FirstOrDefault(x => (string)x["id"] == id); var seg = (s?["segments"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(x => (int?)x["n"] == n);
+            if (seg == null) return;
+            seg["rock"] = rock; seg["remote"] = remote; seg.Remove("file"); Save(); Recorder.WriteInfo(s);
+        }
+    }
+    /// parts that should be in a cloud but are still here (the upload failed, or Bedrock closed first)
+    public static List<(string id, int n, string file)> PartsHere() {
+        lock (P) return L.SelectMany(s => (s["segments"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+            .Where(x => x["rock"] == null && File.Exists((string)x["file"] ?? ""))
+            .Select(x => ((string)s["id"], (int)x["n"], (string)x["file"]))).ToList();
+    }
+    public static JsonObject Get(string id) { lock (P) return (JsonObject)L.FirstOrDefault(x => (string)x["id"] == id)?.DeepClone(); }
 
     /// file a recording under another game (drag it onto that game). The recorded game - part of its proof -
     /// stays as it was; this only changes where it's listed and which folder the files are in.

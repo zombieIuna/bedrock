@@ -81,7 +81,7 @@ public static class PingMeter {
             bool bad = x.Ms == null || x.Ms >= limit;
             if (!bad) { cur = null; continue; }
             if (cur == null) {
-                cur = new JsonObject { ["t"] = Math.Max(0, Math.Round((x.At - from).TotalSeconds)), ["ms"] = Math.Round(x.Ms ?? 0), ["len"] = 2 };
+                cur = new JsonObject { ["t"] = Math.Max(0, Math.Round((x.At - from).TotalSeconds)), ["ms"] = Math.Round(x.Ms ?? 0), ["len"] = 2.0 };
                 if (x.Ms == null) cur["lost"] = true;
                 if (spikes.Count < 60) spikes.Add(cur);
             } else {
