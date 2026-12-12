@@ -323,6 +323,7 @@ sealed partial class MainForm : Form {
         BeginInvoke(UpdateTray);
     }
     void CyclePanel() {
+        if (InvokeRequired) { BeginInvoke(CyclePanel); return; } // the panel is a window: only its own thread may touch it
         if (panel == null || panel.IsDisposed) { Toast.Show(this, "No verified recording running", $"Start one with {Recorder.Cfg["hkPre"]}", Toast.Kind.Info); return; }
         panel.Cycle();
         Toast.Show(this, "Verified panel: " + panel.ViewName, panel.ViewName == "hidden" ? "Noted in the recording's proof as a hidden stretch" : $"{Recorder.Cfg["hkPanel"]} to change", Toast.Kind.Info);

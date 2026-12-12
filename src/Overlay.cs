@@ -104,6 +104,8 @@ abstract class GlassWindow : Form {
 
     Bitmap bmp; bool privOk;
     public void Render() {
+        // drawing is only ever done on the window's own thread: two threads drawing into the same bitmap deadlock GDI+
+        if (InvokeRequired) { try { BeginInvoke(Render); } catch (InvalidOperationException) { } return; }
         if (IsDisposed || !IsHandleCreated || !Visible) return;
         var sz = Measure();
         if (bmp == null || bmp.Width != sz.Width || bmp.Height != sz.Height) { bmp?.Dispose(); bmp = new Bitmap(sz.Width, sz.Height, PixelFormat.Format32bppArgb); }
