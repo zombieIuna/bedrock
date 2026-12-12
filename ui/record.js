@@ -687,7 +687,7 @@ Object.assign(ACT, {
 });
 
 // ---------- Settings → Recording ----------
-async function bkSettings(patch) { S.backup = await call('backupSettings', { settings: patch }); rerender(); }
+async function bkSettings(patch) { try { S.backup = await call('backupSettings', { settings: patch }); } catch (e) { notice("Couldn't change backups: " + e.message, 'bad'); } rerender(); }
 function recSettingsSection(t) {
   const st = S.rec; if (!st) { loadRec().then(() => tab() === t && rerender()); return `<h2 id="s-Recording">Recording</h2><p class="muted">Loading…</p>`; }
   if (!S.backup) { S.backup = {}; call('backupState').then(b => { S.backup = b; if (tab() === t) rerender(); }).catch(() => { }); }
@@ -755,6 +755,10 @@ Object.assign(ACT, {
   bkRemote: (name, el) => { const all = (S.remotes || []).map(r => r.name); let cur = S.backup.remotes || all; cur = el.checked ? [...new Set([...cur, name])] : cur.filter(x => x !== name); return bkSettings({ remotes: cur.length === all.length ? null : cur }); },
   bkShowKey: async () => { F().bkKey = F().bkKey ? null : await call('backupKey'); rerender(); },
 });
+// switches (sw) all click as "toggle"; these ones change real settings, not a form field
+const REC_SWITCHES = ['bufOn', 'audDesk', 'audMic', 'bkOn', 'bkPhones', 'bkKeep'];
+const _toggleAct = ACT.toggle;
+ACT.toggle = (k, el) => REC_SWITCHES.includes(k) ? ACT[k](el) : _toggleAct(k, el);
 const _setRecUmode = ACT.set;
 ACT.set = (k, el) => { if (k === 'recUmode') return recSettings({ usernameMode: el.dataset.v }); return _setRecUmode(k, el); };
 const _settingsRender = VIEWS.settings.render;

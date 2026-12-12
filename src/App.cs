@@ -605,7 +605,7 @@ sealed partial class MainForm : Form {
             case "sessionPartDelete": { var (rock, all) = Sessions.DeletePart((string)m["id"], (int)m["n"]); return new JsonObject { ["sessions"] = Sessions.All(), ["rock"] = rock, ["all"] = all }; }
             case "sessionCopy": return StartJob("Saving a copy", j => {
                 var s = Sessions.All().OfType<JsonObject>().FirstOrDefault(x => (string)x["id"] == (string)m["id"]) ?? throw new BedrockError("Recording not found.");
-                var to = (string)m["to"]; CopyWithProgress(j, (string)s["file"], to); return new JsonObject { ["path"] = to };
+                var to = (string)m["to"]; CopyTagged(j, s, (string)s["file"], to); return new JsonObject { ["path"] = to };
             });
             case "peerVideo": return StartJob("Downloading from " + ((string)m["pc"] ?? "the other PC"), j => {
                 var to = (string)m["to"];
@@ -1065,6 +1065,42 @@ sealed partial class MainForm : Form {
             using (var b = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20)) {
                 var buf = new byte[1 << 20]; int n;
                 while ((n = a.Read(buf)) > 0) { j.Cts.Token.ThrowIfCancellationRequested(); b.Write(buf, 0, n); done += n; Progress(j, "Copying", done, total); }
+            }
+            File.Move(part, to, true);
+        } catch { try { File.Delete(part); } catch { } throw; }
+    }
+
+    /// "Save a copy" of a recording: the same video (no re-encode), with its title, description, game and date
+    /// written into the file's own details, so Explorer and video players show them. Plain copy if FFmpeg can't.
+    void CopyTagged(Job j, JsonObject s, string from, string to) {
+        var ff = Recorder.FfMpeg;
+        if (ff == null || !File.Exists(from)) { CopyWithProgress(j, from, to); return; }
+        if (Path.GetFullPath(from).Equals(Path.GetFullPath(to), StringComparison.OrdinalIgnoreCase)) throw new BedrockError("That's the recording itself - pick another place.");
+        long total = new FileInfo(from).Length;
+        if (Store.FreeOn(Path.GetDirectoryName(to)) < total + 50_000_000) throw new BedrockError($"Not enough space there ({Fmt(total)} needed).");
+        string title = (string)s["title"] is { Length: > 0 } t ? t : (string)s["mode"] == "prerecord" ? "Verified recording" : "Recording";
+        string desc = (string)s["description"] ?? "", game = (string)s["game"]?["name"] ?? "";
+        DateTime? when = DateTime.TryParse((string)s["started"], null, System.Globalization.DateTimeStyles.RoundtripKind, out var w) ? w : null;
+        var tags = (s["tags"] as JsonArray)?.Select(x => (string)x).Where(x => !string.IsNullOrEmpty(x)).ToArray() ?? Array.Empty<string>();
+        var part = to + ".part.mp4";
+        var psi = new ProcessStartInfo(ff) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        foreach (var a in new[] { "-hide_banner", "-loglevel", "error", "-y", "-i", from, "-map", "0", "-c", "copy", "-map_metadata", "0" }) psi.ArgumentList.Add(a);
+        void Meta(string k, string v) { psi.ArgumentList.Add("-metadata"); psi.ArgumentList.Add($"{k}={v}"); }
+        Meta("title", title);
+        Meta("comment", desc); Meta("description", desc); Meta("synopsis", desc);
+        Meta("album", game); Meta("show", game);
+        Meta("genre", "Game recording");
+        Meta("keywords", string.Join(", ", tags));
+        if (when is DateTime d) { Meta("date", d.ToLocalTime().ToString("yyyy-MM-dd")); Meta("creation_time", d.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")); }
+        foreach (var a in new[] { "-movflags", "+faststart", "-f", "mp4", part }) psi.ArgumentList.Add(a);
+        try {
+            using (var p = Process.Start(psi)) {
+                var err = p.StandardError.ReadToEndAsync();
+                while (!p.WaitForExit(300)) {
+                    if (j.Cts.IsCancellationRequested) { try { p.Kill(true); } catch { } j.Cts.Token.ThrowIfCancellationRequested(); }
+                    try { Progress(j, "Copying", Math.Min(total, new FileInfo(part).Length), total); } catch { }
+                }
+                if (p.ExitCode != 0) { Store.Log("tagged copy: " + err.Result.Trim()); try { File.Delete(part); } catch { } CopyWithProgress(j, from, to); return; }
             }
             File.Move(part, to, true);
         } catch { try { File.Delete(part); } catch { } throw; }
