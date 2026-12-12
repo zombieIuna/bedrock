@@ -687,6 +687,8 @@ Object.assign(ACT, {
 });
 
 // ---------- Settings → Recording ----------
+// GOST layers / Streebog checks run in software and are the slow part of a backup
+const slowChain = b => { const c = (S.chains || []).find(x => x.id === (b.chainId || S.chains?.[0]?.id)); return !!c && ((c.layers || []).some(l => l !== 'aes256' && l !== 'chacha20') || /streebog|sha3/.test(c.mac || '')); };
 async function bkSettings(patch) { try { S.backup = await call('backupSettings', { settings: patch }); } catch (e) { notice("Couldn't change backups: " + e.message, 'bad'); } rerender(); }
 function recSettingsSection(t) {
   const st = S.rec; if (!st) { loadRec().then(() => tab() === t && rerender()); return `<h2 id="s-Recording">Recording</h2><p class="muted">Loading…</p>`; }
@@ -731,7 +733,7 @@ function recSettingsSection(t) {
       ${b.on ? `
       <div class="set-grid" style="margin-top:8px">
         <span>Copies</span>${seg('bkCopies', b.copies ?? 1, [[1, '1 place'], [2, '2 places'], [9, 'Everywhere']])}
-        <span>Chain</span><select class="in sm" data-m="bk.chainId" style="width:auto">${(S.chains || []).map(ch => `<option value="${ch.id}" ${ch.id === (b.chainId || S.chains[0]?.id) ? 'selected' : ''}>${esc(ch.name)}</option>`).join('')}</select>
+        <span>Chain</span><span><select class="in sm" data-m="bk.chainId" style="width:auto">${(S.chains || []).map(ch => `<option value="${ch.id}" ${ch.id === (b.chainId || S.chains[0]?.id) ? 'selected' : ''}>${esc(ch.name)}</option>`).join('')}</select>${slowChain(b) ? ` <button class="btn sm ghost" data-act="bkFast" title="AES-256 + HMAC-SHA-512, hardware accelerated">${ic('lock')}Use a fast AES-256 chain</button>` : ''}</span>
       </div>
       <h3 style="margin-top:12px">Where</h3>
       ${remotes.length ? remotes.map(r => { const on = !pick || pick.includes(r.name); const sp = spots.find(x => x.kind === 'remote' && x.id === r.name);
@@ -750,6 +752,11 @@ Object.assign(ACT, {
   audDesk: () => recSettings({ desktopAudio: !S.rec.cfg.desktopAudio }),
   audMic: () => recSettings({ mic: !S.rec.cfg.mic }),
   bkOn: () => bkSettings({ on: !S.backup.on }),
+  bkFast: async () => {
+    let fast = (S.chains || []).find(c => (c.layers || []).every(l => l === 'aes256') && c.mac === 'hmac-sha512' && !c.hasPepper);
+    const id = fast ? fast.id : await ACT.fastChain();
+    await bkSettings({ chainId: id }); notice('Backups now use AES-256 - much faster', 'good');
+  },
   bkPhones: () => bkSettings({ phones: !S.backup.phones }),
   bkKeep: () => bkSettings({ keepPc: !S.backup.keepPc }),
   bkRemote: (name, el) => { const all = (S.remotes || []).map(r => r.name); let cur = S.backup.remotes || all; cur = el.checked ? [...new Set([...cur, name])] : cur.filter(x => x !== name); return bkSettings({ remotes: cur.length === all.length ? null : cur }); },

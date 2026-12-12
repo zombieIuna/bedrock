@@ -855,7 +855,7 @@ VIEWS.chains = {
       <div class="crumbs">${ic('link')}Chains</div>
       <h1 class="title">Chains</h1>
       <p class="muted">A chain is your recipe: how the password is stretched, which ciphers run in which order, how every chunk is sealed. You build it from published, tested standards (Russian GOST by default) - the arrangement and every setting is yours. What keeps the data safe is the key, never the secrecy of the recipe.</p>
-      <div class="btns"><button class="btn primary" data-act="newChain">${ic('plus')}New chain</button><button class="btn" data-act="importChain">${ic('download')}Import .chain</button></div>
+      <div class="btns"><button class="btn primary" data-act="newChain">${ic('plus')}New chain</button><button class="btn" data-act="fastChain" title="AES-256 + HMAC-SHA-512: the standard banks use, hardware accelerated - several times faster than GOST">${ic('plus')}New fast chain (AES-256)</button><button class="btn" data-act="importChain">${ic('download')}Import .chain</button></div>
       <div class="list">${S.chains.map(c => { const r = f.scores[c.id]; return `<div class="row" data-act="chain" data-arg="${c.id}">${ic('link')}<div class="grow"><div class="t">${esc(c.name)}${c.id === S.settings.defaultChain ? ' <span class="chip accent">default</span>' : ''}</div><div class="s">${esc(chainText(c))} · ${esc(S.macs[c.mac] || c.mac)}${c.detached ? ' · detached' : ''}${c.hasPepper ? ' · holds a secret' : ''}</div></div>${r ? `<span class="chip" style="color:${scoreColor(r.score)}">${esc(r.label)} ${r.score}</span>` : ''}</div>`; }).join('')}</div>
     </div>`;
   }
@@ -866,6 +866,13 @@ Object.assign(ACT, {
     const c = { name: 'My chain', notes: '', kdf: [{ algo: 'argon2id', memoryMiB: 256, iterations: 3, parallelism: 4, logN: 17, r: 8 }], layers: ['kuznyechik'], mac: 'hmac-streebog512', chunkKiB: 1024, saltBytes: 32, padding: 'padme', detached: false, needPassword: true, needKeyfiles: 0, format: 'bedrock-chain/1', id: Math.random().toString(16).slice(2, 18) };
     S.chains = await call('chainSave', { chain: c, pepper: 'none' });
     go('chain', c.id);
+  },
+  // AES-256 (AES-NI) + HMAC-SHA-512: the world standard, ~7x faster here than Kuznyechik + HMAC-Streebog
+  fastChain: async () => {
+    const c = { name: 'Fast (AES-256)', notes: 'AES-256 with HMAC-SHA-512 - the standard banks use, hardware accelerated.', kdf: [{ algo: 'argon2id', memoryMiB: 256, iterations: 3, parallelism: 4, logN: 17, r: 8 }], layers: ['aes256'], mac: 'hmac-sha512', chunkKiB: 1024, saltBytes: 32, padding: 'padme', detached: false, needPassword: true, needKeyfiles: 0, format: 'bedrock-chain/1', id: Math.random().toString(16).slice(2, 18) };
+    S.chains = await call('chainSave', { chain: c, pepper: 'none' });
+    if (tab().view === 'chains') { notice('Fast chain added - pick it when you encrypt, or for backups in Settings → Recording', 'good'); rerender(); }
+    return c.id;
   },
   importChain: async () => { const p = await call('pickFiles', { multi: false, title: 'A .chain file', filter: 'Bedrock chains|*.chain|All files|*.*' }); if (p[0]) openPath(p[0]); },
 });
